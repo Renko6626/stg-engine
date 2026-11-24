@@ -3,7 +3,7 @@
 //! `body: &mut WorldBody` + `tables: &WorldTables`，取代原先单独的 `diag` 字段）。
 //!
 //! 指令编码：1 头字（opcode 在低 8 位，余位留白供未来 mask）+ N 操作数字（N 由
-//! `ops::ARITY` 钉死）。循环：预算门（任务 1024 + 全局）→ 取头字（pc 越界 Fault(1)）→
+//! `ops::ARITY` 钉死）。循环：预算门（任务 4096 + 全局）→ 取头字（pc 越界 Fault(1)）→
 //! op 低 8 位 → `op_implemented`? → 按 `ARITY` 取操作数字（越界 Fault(1)）→ 语义分派 →
 //! `WAIT` 写 `wait` 并 `Yield` / `END` → `End`。
 //!
@@ -25,8 +25,8 @@ use crate::math::trig;
 use crate::tables::WorldTables;
 use crate::world::{POOL_TASK, WorldBody};
 
-/// 单任务每帧指令预算（spec 拍板 2：双层，超限确定性杀）。
-pub const TASK_BUDGET: u32 = 1024;
+/// 单任务每帧指令预算（ENGINE_VER33：1024→4096；双层，超限确定性杀）。
+pub const TASK_BUDGET: u32 = 4096;
 
 /// 全局每帧指令预算（跨任务共享层，按池索引升序消耗，I4：两机饿死同一批）。
 pub(crate) const GLOBAL_BUDGET: u32 = 65536;
@@ -38,7 +38,7 @@ pub const FAULT_BAD_OP: u8 = 0;
 pub const FAULT_PC_OOB: u8 = 1;
 /// 求值栈上溢或下溢。
 pub const FAULT_STACK: u8 = 2;
-/// 指令预算耗尽（任务 1024 或全局余额先到者）。
+/// 指令预算耗尽（任务 4096 或全局余额先到者）。
 pub const FAULT_BUDGET: u8 = 3;
 /// 除零（`DIV`/`MOD`/`DIVF`）。
 pub const FAULT_DIV_ZERO: u8 = 4;
@@ -105,10 +105,10 @@ pub(crate) struct VmCtx<'a> {
 
 /// 从 `task.pc` 起解释执行，直到 `WAIT` 让出 / `END` 完成 / Fault。
 ///
-/// 薄包装：先按「任务内 1024、全局余额」取小算出这次最多能跑几条，交给
+/// 薄包装：先按「任务内 4096、全局余额」取小算出这次最多能跑几条，交给
 /// [`exec_inner`] 用**单个倒数**烧；退出时把实际烧掉的条数（`n0 - left`）一次性从
 /// `*ctx.budget` 扣回——语义与合并前的双检查逐位等价（引擎第二刀 §4.3）：单任务恰在
-/// 第 1025 条指令处报 `FAULT_BUDGET`（`budget_boundary_1024_ok_1025_faults`），全局余额
+/// 第 4097 条指令处报 `FAULT_BUDGET`（`budget_boundary_4096_ok_4097_faults`），全局余额
 /// 在任务运行中途耗尽时该任务同样报 fault 且事后 `*ctx.budget == 0`
 /// （`global_budget_exhaustion_also_faults`）。
 pub(crate) fn exec(task: &mut Task, ctx: &mut VmCtx) -> Exec {
@@ -119,7 +119,7 @@ pub(crate) fn exec(task: &mut Task, ctx: &mut VmCtx) -> Exec {
     r
 }
 
-/// 真解释核——预算已在 [`exec`] 里合成 `left` 这一个倒数（任务内 1024 与全局余额
+/// 真解释核——预算已在 [`exec`] 里合成 `left` 这一个倒数（任务内 4096 与全局余额
 /// 谁先到都在这条上体现，不再各自查各自的）。加载闸（`image::validate_code`，引擎
 /// 第二刀 §4）已经把「坏 op / 保留位非零 / 操作数越界 / 跳转目标非法 / CALL·SPAWN
 /// 目标不对 / 局部下标越界 / syscall 号不在白名单」这些**静态可判**的问题挡在了镜像
@@ -134,8 +134,8 @@ pub(crate) fn exec(task: &mut Task, ctx: &mut VmCtx) -> Exec {
 /// 校验同一件事，互不依赖。
 fn exec_inner(task: &mut Task, ctx: &mut VmCtx, left: &mut u32) -> Exec {
     loop {
-        // 预算门：进 exec 时已取 left = min(任务内 1024, 全局余额)——任一耗尽都在下一条
-        // 指令处报错，恰在第 1025 条（或全局余额用尽后的下一条）触发，语义同合并前
+        // 预算门：进 exec 时已取 left = min(任务内 4096, 全局余额)——任一耗尽都在下一条
+        // 指令处报错，恰在第 4097 条（或全局余额用尽后的下一条）触发，语义同合并前
         // （引擎第二刀 §4.3）。
         if *left == 0 {
             return Exec::Fault(FAULT_BUDGET);
@@ -485,7 +485,7 @@ fn fault_event(task_index: u16, fault_code: u8, script: SubId) -> Event {
 /// **"没轮到"与"自己撞墙"的边界**：进 `exec` 前若全局预算已耗尽为 0，视同调度层门禁
 /// （同 `wait`）——静默跳过、任务状态原封不动、次帧满血重跑，**不产生 `Fault`、不杀**：
 /// 这是"这一帧没轮到它"，不是它的错。但凡任务真正进了 `exec`（预算 >0 起跑），期间不论撞上
-/// 自己的 1024 上限、还是把共享池撞到 0，都按既有语义 `Exec::Fault(FAULT_BUDGET)`——响亮地杀 +
+/// 自己的 4096 上限、还是把共享池撞到 0，都按既有语义 `Exec::Fault(FAULT_BUDGET)`——响亮地杀 +
 /// 事件 + 计数（"死循环是作者 bug"，两机确定性撞在同一批任务上，I4）。两态用"进 `exec` 前
 /// `budget` 是否已经是 0"一刀切分，`exec` 不必上报"这次到底跑了几条"。
 pub(crate) fn run_tasks(
@@ -1064,21 +1064,21 @@ mod tests {
     }
 
     #[test]
-    fn budget_boundary_1024_ok_1025_faults() {
-        // 1023 条 JMP + 1 条 END = 恰 1024 条指令，不该 Fault。
-        let code_ok = jmp_chain_then_end(1023);
+    fn budget_boundary_4096_ok_4097_faults() {
+        // 4095 条 JMP + 1 条 END = 恰 4096 条指令，不该 Fault。
+        let code_ok = jmp_chain_then_end(4095);
         let (r, _) = run(&code_ok);
-        assert_eq!(r, Exec::End, "恰 1024 条整不 Fault");
+        assert_eq!(r, Exec::End, "恰 4096 条整不 Fault");
 
-        // 1024 条 JMP + 1 条 END = 1025 条指令，第 1025 条（END）恰好触发 Fault(3)。
-        let code_fault = jmp_chain_then_end(1024);
+        // 4096 条 JMP + 1 条 END = 4097 条指令，第 4097 条（END）恰好触发 Fault(3)。
+        let code_fault = jmp_chain_then_end(4096);
         let (r, _) = run(&code_fault);
-        assert_eq!(r, Exec::Fault(FAULT_BUDGET), "第 1025 条恰 Fault(3)");
+        assert_eq!(r, Exec::Fault(FAULT_BUDGET), "第 4097 条恰 Fault(3)");
     }
 
     #[test]
     fn global_budget_exhaustion_also_faults() {
-        // 自跳转死循环：全局预算 5 应先于任务 1024 上限触发。
+        // 自跳转死循环：全局预算 5 应先于任务 4096 上限触发。
         let code = [OP_JMP as u32, 0];
         let mut task = Task::default();
         let mut budget = 5u32;

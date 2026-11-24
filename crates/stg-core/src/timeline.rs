@@ -541,11 +541,11 @@ impl Timeline {
     }
 }
 
-// ── InputLog 字节格式 v2 ───────────────────────────────────────────────────
+// ── InputLog 字节格式 v3 ───────────────────────────────────────────────────
 //
 // magic "STGR" | file_ver u8 | ENGINE_VER u32 | tables_hash u64 | image_hash u64 | vocab_hash u64
 // | boot: tag u8 (+ 0: seed u64, rank i32, start i32, loadout{character u8, power u16, lives u8,
-//   bombs u8} / 1: world_checksum u64)（v2 玩法刀：删 time_stops）
+//   bombs u8}, collision_mode u8, collision_flags u8 / 1: world_checksum u64)
 // | n_frames u32 | frames[n]: frame u32, (buttons u32, _pad u32) × MAX_PLAYERS
 // | n_cuts u32 | cuts[n]: at u32, to u32, player u8
 // | fnv u64（对以上全部字节的 FNV-1a 64）
@@ -682,8 +682,8 @@ impl InputLog {
                 let lives = take(&mut r, 1)?[0];
                 let bombs = take(&mut r, 1)?[0];
                 let mode = take(&mut r, 1)?[0];
-                let graze = take(&mut r, 1)?[0];
-                let rules = CollisionRules::from_wire(mode, graze)
+                let flags = take(&mut r, 1)?[0];
+                let rules = CollisionRules::from_wire(mode, flags)
                     .ok_or(ReplayError::InvalidCollisionRules)?;
                 Boot::NewGameAt {
                     seed,
@@ -767,7 +767,9 @@ mod tests {
     #[test]
     fn collision_rules_survive_snapshot_save_preview_and_replay() {
         use crate::collision::{CollisionMode, CollisionRules};
-        let rules = CollisionRules::new(CollisionMode::Modern, false);
+        let ordinary = CollisionRules::new(CollisionMode::Modern, false);
+        let rules = ordinary.with_force_enemy_invulnerable(true);
+        assert!(!rules.graze_enabled());
         let image = root_image();
         let mut live =
             Timeline::new_game_at_with_rules(42, 2, 0, Loadout::default(), rules, image.clone())
@@ -797,7 +799,7 @@ mod tests {
         assert_eq!(replayed.world().checksum(), checksum);
         assert_ne!(
             World::new_with_rules(42, rules).checksum(),
-            World::new(42).checksum()
+            World::new_with_rules(42, ordinary).checksum()
         );
     }
 

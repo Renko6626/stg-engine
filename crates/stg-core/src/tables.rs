@@ -722,6 +722,12 @@ impl WorldTables {
         out
     }
 
+    /// 检查内存中的表内容是否仍与绑定的哈希一致。
+    pub fn has_valid_content_hash(&self) -> bool {
+        let bytes = self.to_bytes();
+        self.content_hash == u64::from_le_bytes(bytes[8..TABLE_HEADER].try_into().unwrap())
+    }
+
     /// 从规范字节反序列化（只读整数，守 I1）。校验 magic/version、自校 body FNV、arity、`validate`。
     pub fn from_bytes(buf: &[u8]) -> Result<WorldTables, TableLoadError> {
         use crate::checksum::Fnv1a64;

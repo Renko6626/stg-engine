@@ -2,15 +2,24 @@
 //!
 //! `CompileError` 没有 file 字段(ast.rs 契约出入,单文件世界的既定形态),本模块
 //! 不改它,改"包装":① 每单元独立 parse 预检——语法错天然带局部行号、跨文件撞名
-//! 在此层报(两处位置都知道);② 预检通过后按传入序拼接源文本走既有 `compile()`
+//! 在此层报(两处位置都知道);② 预检通过后按传入序拼接源文本走既有 `compile_for_table()`
 //! 单管线(typeck/slots/codegen 零改动);③ 出错时把全局行号经边界表回译成
 //! (文件名, 局部行号),src_line 已由管线从拼接文本回填、内容正确无需再动。
 //! 产物不依赖收集顺序:codegen `build()` 按 sub 名排序出 canonical id(lib.rs)。
 
-use super::{CompileError, compile, parse};
+use super::{CompileError, compile_for_table, parse};
 use stg_core::ecl::image::EclImage;
+use stg_core::tables::{TABLES_V0, WorldTables};
 
 pub fn compile_units(units: &[(String, String)]) -> Result<EclImage, Vec<(String, CompileError)>> {
+    compile_units_for_table(units, &TABLES_V0)
+}
+
+/// 按指定表编译多个源码单元，错误保留各单元的文件名和局部行号。
+pub fn compile_units_for_table(
+    units: &[(String, String)],
+    table: &WorldTables,
+) -> Result<EclImage, Vec<(String, CompileError)>> {
     if units.is_empty() {
         return Err(vec![(
             String::new(),
@@ -95,7 +104,7 @@ pub fn compile_units(units: &[(String, String)]) -> Result<EclImage, Vec<(String
     }
     // ③ 单管线编译 + 行号回译:全局行 L(1-based)属于满足 bases[i] < L <= bases[i]+行数
     //    的单元 i,即 bases 中最后一个 < L 的元素;局部行 = L - bases[i]。
-    compile(&combined, "<multi>").map_err(|ce| {
+    compile_for_table(&combined, "<multi>", table).map_err(|ce| {
         ce.into_iter()
             .map(|mut e| {
                 let idx = bases.partition_point(|&b| b < e.line).saturating_sub(1);

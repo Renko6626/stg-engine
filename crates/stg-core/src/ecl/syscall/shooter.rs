@@ -371,6 +371,7 @@ pub(super) fn sys_sh_fire(task: &mut Task, ctx: &mut VmCtx) -> Result<(), u8> {
                 transform_head: crate::xform::XFORM_NONE,
                 xform_wait: 0,
                 xform_next: 0,
+                offscreen_keep_left: 0,
                 born_frame: ctx.body.frame,
             };
             let handle = if sh.binding.program_plus_one != 0 {

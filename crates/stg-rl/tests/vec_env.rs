@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use stg_core::input::BTN_RIGHT;
 use stg_core::math::Fx;
+use stg_core::tables::{WorldTables, build_tables_v0};
 use stg_rl::encode;
 use stg_rl::env::*;
 use stg_rl::layout::{ITEMS_CAP, LASERS_CAP, off};
@@ -129,6 +131,80 @@ fn deterministic_across_thread_counts() {
         saw_done,
         "300 步随机动作应至少结束过一局（否则本测试没覆盖自动 reset）"
     );
+}
+
+#[test]
+fn custom_image_tables_reach_boot_warmup_steps_and_observations() {
+    let mut table = build_tables_v0();
+    table.color_stride = 8;
+    table.appearances = vec![table.appearances[0]; 16].into_boxed_slice();
+    table.appearances[8].radius = Fx::from_int(9);
+    table.characters[1].hit_radius = Fx::from_int(3);
+    table.characters[1].high_speed = Fx::from_int(7);
+    let table = Arc::new(WorldTables::from_bytes(&table.to_bytes()).unwrap());
+
+    let units = [
+        ("main.ecl".into(), "sub main() { attack(); }".into()),
+        (
+            "attack.ecl".into(),
+            "sub attack() { _ = fire(8, 0, 0fx, 100fx, 0fx, 0deg, none, none); }".into(),
+        ),
+    ];
+    assert!(compile(&units).unwrap_err().contains("attack.ecl"));
+    let custom = compile_with_tables(&units, table.clone()).unwrap();
+    assert!(std::ptr::eq(custom.tables(), table.as_ref()));
+    let builtin = compile(&[("idle.ecl".into(), "sub main() { wait(1000); }".into())]).unwrap();
+    let builtin_speed = builtin.tables().characters[1].high_speed;
+    let cfg = EnvConfig {
+        collision_rules: Default::default(),
+        images: vec![custom, builtin],
+        starts: vec![
+            Start {
+                image: 0,
+                mark: 0,
+                rank: 1,
+                weight: 1.0,
+            },
+            Start {
+                image: 1,
+                mark: 0,
+                rank: 1,
+                weight: 1.0,
+            },
+        ],
+        frame_skip: 1,
+        max_frames: 2,
+        warmup_max: 8,
+        end_on: vec![],
+        bullets_cap: 4,
+        seed: 7,
+    };
+
+    let mut vec = VecEnv::new(cfg, 1, 1).unwrap();
+    let mut buf = Owned::new(1, 4);
+    let read_fx = |bytes: &[u8], offset: usize| {
+        Fx::from_raw(i32::from_le_bytes(
+            bytes[offset..offset + 4].try_into().unwrap(),
+        ))
+    };
+
+    vec.set_start_weights(vec![1.0, 0.0]).unwrap();
+    vec.reset(&mut buf.view()).unwrap();
+    assert!(buf.frame[0] > 0, "test must exercise warmup");
+    assert_eq!(read_fx(&buf.player, off::player::HIT_R), Fx::from_int(3));
+    assert_eq!(read_fx(&buf.player, off::player::SPEED), Fx::from_int(7));
+    assert_eq!(buf.bullets_total[0], 1);
+    assert_eq!(read_fx(&buf.bullets, off::bullet::RADIUS), Fx::from_int(9));
+    let x = read_fx(&buf.player, off::player::X);
+
+    vec.step(&[BTN_RIGHT], &mut buf.view()).unwrap();
+    assert_eq!(read_fx(&buf.player, off::player::X) - x, Fx::from_int(7));
+
+    vec.set_start_weights(vec![0.0, 1.0]).unwrap();
+    vec.step(&[0], &mut buf.view()).unwrap();
+    assert_eq!(buf.done[0], DONE_TIMEOUT);
+    assert_eq!(read_fx(&buf.player, off::player::SPEED), builtin_speed);
+    assert_eq!(buf.bullets_total[0], 0);
 }
 
 #[test]

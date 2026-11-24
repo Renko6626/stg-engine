@@ -52,6 +52,80 @@ def test_build_info_and_hello():
     assert stg_rl.EVENT_COLUMNS[0] == "died" and len(stg_rl.EVENT_COLUMNS) == 8
 
 
+@pytest.mark.parametrize("enemy_x,focus,per_volley", [(0, False, 60), (16, True, 30)])
+def test_parallel_shot_damage_and_cadence(tmp_path, enemy_x, focus, per_volley):
+    profile_file = tmp_path / "shots.json"
+    profile_file.write_text(json.dumps({"offsets_px": [-8, 8], "damage": 30, "interval_frames": 4}))
+    source = f"""
+    async sub target() {{ set_hurtbox(18fx); loop {{ wait(1); }} }}
+    sub main() {{
+        _ = spawn_enemy({enemy_x}fx, 312fx, 2000, 0, 0, 0, target);
+        _ = spawn_enemy({enemy_x}fx, 240fx, 2000, 0, 0, 0, target);
+        loop {{ wait(60); }}
+    }}"""
+    profile = stg_rl.load_shot_profile(profile_file)
+    image = stg_rl.compile_sources([("main.ecl", source)], shot_profile=profile)
+    env = stg_rl.VecEnv(1, 1, {"g": image}, [stg_rl.Start("g")], warmup_max=0)
+    env.reset()
+    buttons = (1 << 4) | ((1 << 6) if focus else 0)
+    hp_offset = stg_rl.OFFSETS["enemies"]["hp"][0]
+    hp = []
+    for _ in range(72):
+        b = env.step([buttons])
+        row = b["enemies"][0, 0]
+        hp.append(int.from_bytes(row[hp_offset:hp_offset + 4], "little", signed=True))
+    damage = -np.diff(hp)
+    hits = np.flatnonzero(damage > 0)
+    assert len(hits) >= 15
+    np.testing.assert_array_equal(damage[hits], per_volley)
+    np.testing.assert_array_equal(np.diff(hits), 4)
+    rear = b["enemies"][0, 1]
+    assert int.from_bytes(rear[hp_offset:hp_offset + 4], "little", signed=True) == 2000
+
+
+def test_enemy_invulnerability_defaults_and_overrides_across_episode_starts(tmp_path):
+    source = """
+    async sub target() { set_invuln(0); set_hurtbox(100fx); loop { wait(1); } }
+    sub main() {
+        mark(7);
+        _ = spawn_enemy(0fx, 312fx, 2000, 0, 0, 0, target);
+        loop { wait(60); }
+    }
+    """
+    (tmp_path / "main.ecl").write_text(source, encoding="utf-8")
+    images = {
+        "plain": stg_rl.compile_sources([("main.ecl", source)]),
+        "protected": stg_rl.compile_dir(tmp_path, force_enemy_invulnerable_by_default=True),
+    }
+    starts = [stg_rl.Start(name, mark=7) for name in images]
+    hp_offset = stg_rl.OFFSETS["enemies"]["hp"][0]
+    hit_column = stg_rl.EVENT_COLUMNS.index("shot_hits")
+
+    for override in [False, True, None]:
+        env = stg_rl.VecEnv(
+            1, 1, images, starts, max_frames=32, warmup_max=16,
+            force_enemy_invulnerable=override,
+        )
+        env.set_start_weights([1, 0])
+        b = env.reset()
+        env.set_start_weights([0, 1])
+
+        for image in images:
+            expected_invulnerable = override if override is not None else image == "protected"
+            assert b["frame"][0] > 0
+            assert b["enemies_count"][0] == 1
+            hits = 0
+            for _ in range(31):
+                b = env.step([1 << 4])
+                hits += int(b["events"][0, hit_column])
+            row = b["enemies"][0, 0]
+            hp = int.from_bytes(row[hp_offset:hp_offset + 4], "little", signed=True)
+            assert (hp == 2000) == expected_invulnerable
+            assert (hits == 0) == expected_invulnerable
+            b = env.step([0])
+            assert b["done"][0] == 3
+
+
 def test_reset_step_shapes_and_done():
     env = make()
     b = env.reset()

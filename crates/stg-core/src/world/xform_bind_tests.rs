@@ -47,6 +47,7 @@ fn init() -> BulletInit {
         transform_head: XFORM_NONE,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: 0,
     }
 }
@@ -264,4 +265,39 @@ fn xform_program_rejects_data_jumps_and_unavailable_captures() {
         }],
     );
     assert!(XformPrograms::try_new(vec![p]).is_err());
+}
+
+#[test]
+fn step_reentry_with_zero_duration_cancels_previous_scratch() {
+    let image = image(program(
+        vec![
+            slot(OP_STEP_SPEED, 1, [8 * 65536, 4]),
+            XformSlot::default(),
+            slot(OP_LOOP, 0, [0, 2]),
+        ],
+        vec![XformOpParams {
+            slot: 0,
+            args: vec![
+                XformParam::Constant(8 * 65536),
+                XformParam::Effect(XformExpr::Read(XformRead::Global(21))),
+            ],
+        }],
+    ));
+    let mut w = World::new(1);
+    w.body.set_var(21, 4);
+    let b = bind(&mut w, &image, &[]);
+    let h = w
+        .body
+        .create_bullet_with_bound_xform(init(), &b, image.xforms(), &TABLES_V0);
+    tick(&mut w, &image);
+    w.body.set_var(21, 0);
+    tick(&mut w, &image);
+    assert_eq!(w.body.bullets.speed[h.index as usize], Fx::from_int(8));
+    tick(&mut w, &image);
+    assert_eq!(w.body.bullets.speed[h.index as usize], Fx::from_int(8));
+    assert_eq!(
+        w.body.bullets.flags[h.index as usize] & crate::bullets::BULLET_STEP_LIVE,
+        0
+    );
+    assert_eq!(w.body.diag.contract_viol, 0);
 }

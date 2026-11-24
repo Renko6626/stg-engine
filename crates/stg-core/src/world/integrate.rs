@@ -103,6 +103,9 @@ impl WorldBody {
                 if self.bullets.flags[i] & crate::bullets::BULLET_BOUNCE_MASK != 0 {
                     self.bounce_bullet(i);
                 }
+                if self.bullets.offscreen_keep_left[i] > 0 {
+                    self.bullets.offscreen_keep_left[i] -= 1;
+                }
                 if self.bullets.life[i] != 0xFFFF && self.bullets.life[i] > 0 {
                     self.bullets.life[i] -= 1;
                 }
@@ -524,6 +527,7 @@ mod tests {
                 transform_head: 0,
                 xform_wait: 0,
                 xform_next: 0,
+                offscreen_keep_left: 0,
                 born_frame: 0,
             },
             seq,

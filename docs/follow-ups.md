@@ -685,7 +685,7 @@ padding）而非内存内 `size_of`——这与四件套里"④ 存档格式"那
 3. **`ecl/mod.rs` 的 `SAFE_SYSCALLS` 注释说五个 syscall 都是 0 参**：实际 `SYS_RAND_RANGE` 与
    `SYS_GET_VAR` 各弹一个参数。空栈时落到 `FAULT_STACK`（在允许集合内），行为无害，注释错。
 4. **有偏 fuzz 不生成 JMP / JZ / CALL / SPAWN**：`FAULT_BUDGET`、`FAULT_CALL_DEPTH` 不经 fuzz
-   覆盖，只靠确定性测试（`budget_boundary_1024_ok_1025_faults` 等）。要补的话需要先算指令边界
+   覆盖，只靠确定性测试（`budget_boundary_4096_ok_4097_faults` 等）。要补的话需要先算指令边界
    再生成合法跳转目标。
 5. **没有专门测「`STOP_FX` 之前必须 materialize」**（`world/motion.rs` 的 `stop_fx_at`）：实现
    正确，而且目前所有读取点都会再 materialize 一次，漏掉它不可观测；但将来重构可能悄悄破坏，

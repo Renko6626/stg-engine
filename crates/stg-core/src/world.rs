@@ -310,6 +310,15 @@ impl WorldBody {
                 break;
             }
             boundaries |= 1 << k;
+            if matches!(
+                s.op,
+                crate::xform::OP_WAIT | crate::xform::OP_OFFSCREEN_KEEP
+            ) && !(0..=u16::MAX as i32).contains(&s.args[0])
+                || s.op == crate::xform::OP_LOOP && s.args[1] < 0
+            {
+                bad = true;
+                break;
+            }
             let ar = crate::xform::ARITY[s.op as usize] as usize;
             if ar > 0 {
                 if k + ar >= crate::xform::SLOTS_PER_SEG {
@@ -332,10 +341,11 @@ impl WorldBody {
             let mut k = 0usize;
             while k < xform.len() {
                 let s = &xform[k];
-                if s.op == crate::xform::OP_LOOP {
+                if matches!(s.op, crate::xform::OP_LOOP | crate::xform::OP_GOTO) {
                     let t = s.args[0];
-                    if !(0..crate::xform::SLOTS_PER_SEG as i32).contains(&t)
-                        || boundaries & (1 << t) == 0
+                    if t != crate::xform::SLOTS_PER_SEG as i32
+                        && (!(0..crate::xform::SLOTS_PER_SEG as i32).contains(&t)
+                            || boundaries & (1 << t) == 0)
                     {
                         bad = true;
                         break;
@@ -345,6 +355,17 @@ impl WorldBody {
             }
         }
         !bad
+    }
+
+    fn clear_xform_scratch(slots: &mut [crate::xform::XformSlot]) {
+        let mut k = 0;
+        while k < slots.len() {
+            let op = slots[k].op;
+            if crate::xform::is_step(op) && k + 1 < slots.len() {
+                slots[k + 1].args = [0; 2];
+            }
+            k += 1 + crate::xform::ARITY[op as usize] as usize;
+        }
     }
 
     /// 创建一颗带变换序列的弹（D4）。序列**拷贝**进弹自有段（尾部清零 = 天然 END）。
@@ -375,6 +396,7 @@ impl WorldBody {
         let dst = self.xforms.seg_slots_mut(seg);
         dst[..xform.len()].copy_from_slice(xform);
         dst[xform.len()..].fill(Default::default()); // 尾零 = 天然 END（复用段写满义务）
+        Self::clear_xform_scratch(dst);
         init.transform_head = seg;
         init.xform_wait = 0;
         init.xform_next = 0;
@@ -451,6 +473,7 @@ impl WorldBody {
                             let dst = self.xforms.seg_slots_mut(seg);
                             dst[..xform.len()].copy_from_slice(xform);
                             dst[xform.len()..].fill(Default::default());
+                            Self::clear_xform_scratch(dst);
                             init.transform_head = seg;
                             init.xform_wait = 0;
                             init.xform_next = 0;
@@ -1184,6 +1207,7 @@ pub(crate) mod test_support {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: w.body.frame,
         })
     }
@@ -1287,6 +1311,7 @@ mod tests {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         }
     }
@@ -1698,6 +1723,7 @@ mod tests {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         })
     }

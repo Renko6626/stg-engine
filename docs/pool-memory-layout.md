@@ -32,13 +32,13 @@ struct BulletPool {
 |---|---|
 | 单个 4B 字段数组（如 `x`） | 8192 × 4B = **32 KB** |
 | **积分热集** `x,y,vx,vy`（全 4B） | 4 × 32KB = **128 KB** |
-| 弹池全 20 字段 + gen/alive | 56 B/弹 × 8192 + 17 KB = **476 160 B ≈ 465 KiB**（表现契约 v2 起含 `born_frame: u32`，模拟相位不读，只有编码器读） |
+| 弹池全 21 字段 + gen/alive | 58 B/弹 × 8192 + 17 KB = **492 544 B ≈ 481 KiB**（表现契约 v2 起含 `born_frame: u32`，模拟相位不读，只有编码器读） |
 
 七个池的实测总账（`gen: u16×cap` 与 `alive: u64×⌈cap/64⌉` 已计入）：
 
 | 池 | cap | 每槽字节 | 池总量 |
 |---|---|---|---|
-| `BulletPool` | 8192 | 56 | 476 160 B ≈ 465 KiB |
+| `BulletPool` | 8192 | 58 | 492 544 B ≈ 481 KiB |
 | `XformSegPool` | 2048 | 每段16×12 B，加4 B程序状态 | 401 664 B ≈ 392.3 KiB |
 | `ShotPool` | 1024 | — | 28 800 B ≈ 28 KiB |
 | `EnemyPool` | 256 | 165 | 42 784 B ≈ 41.8 KiB（ENGINE_VER27：每敌新增4个 `i32`、8个 `Fx` 脚本共享槽，共+12 288 B） |
@@ -86,3 +86,7 @@ struct BulletPool {
 ## ENGINE_VER28：动态 xform 状态
 
 每段增加4 B程序编号/进入采样标记，共8 KiB。每个 ShooterSlot 由44 B增为80 B，256任务×4槽新增36 KiB。World合计新增44 KiB，实测尺寸由哨兵验证：WorldBody 1,078,808 B，World 1,328,720 B。必要捕获复用段尾，每槽存两个i32；共享表达式在EclImage中，不进入World快照。
+
+## ENGINE_VER35：屏外保活
+
+每弹新增`offscreen_keep_left: u16`，弹池、World和存档均增加16,384 B；默认0。实测WorldBody为1,095,192 B，World为1,345,104 B；字段随池宏进入初始化、copy、校验和与存档。计时只影响越界回收，见[xform操作表](xform-ops.md)。

@@ -423,6 +423,7 @@ fn filler_bullet() -> BulletInit {
         transform_head: crate::xform::XFORM_NONE,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: 0,
     }
 }

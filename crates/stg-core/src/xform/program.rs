@@ -1,6 +1,6 @@
 //! Shared programs, phase initialization and compact instance data.
 use super::expr::{XformEvalError, XformExpr};
-use super::{ARITY, OP_END, OP_LOOP, OP_SET_SPRITE, SLOTS_PER_SEG, XformSlot};
+use super::{ARITY, OP_END, OP_GOTO, OP_LOOP, OP_SET_SPRITE, SLOTS_PER_SEG, XformSlot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XformProgramId(u16);
@@ -26,6 +26,7 @@ pub struct XformBinding {
 pub struct XformSegmentState {
     pub program_plus_one: u16,
     pub sampled_slot_plus_one: u8,
+    /// Lowest physical BOUNCE_ARM slot actually executed, plus one; zero means unarmed.
     pub reserved: u8,
 }
 
@@ -64,6 +65,10 @@ pub struct XformProgram {
     pub(crate) boundaries: u16,
 }
 impl XformProgram {
+    pub(crate) fn is_boundary(&self, target: i32) -> bool {
+        target == self.data_start as i32
+            || (0..16).contains(&target) && self.boundaries & (1 << target) != 0
+    }
     pub fn persistent_count(&self) -> usize {
         self.init.persistent.len()
     }
@@ -148,10 +153,12 @@ impl XformPrograms {
             if k < 16 {
                 boundaries |= 1 << k;
             }
-            for slot in &init.slots {
-                if slot.op == OP_LOOP {
+            for (index, slot) in init.slots.iter().enumerate() {
+                if boundaries & (1 << index) != 0 && matches!(slot.op, OP_LOOP | OP_GOTO) {
                     let target = slot.args[0];
-                    if !(0..16).contains(&target) || boundaries & (1 << target) == 0 {
+                    if target != init.slots.len() as i32
+                        && (!(0..16).contains(&target) || boundaries & (1 << target) == 0)
+                    {
                         return Err(XformEvalError::InvalidProgram);
                     }
                 }

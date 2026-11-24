@@ -296,6 +296,7 @@ fn sys_create_bullet_pool_full_pushes_neg1() {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         });
     }

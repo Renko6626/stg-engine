@@ -7,6 +7,7 @@
 //! dtype / C 连续校验在取数组与 `as_slice_mut` 两处做，报错消息含缓冲键名。
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadwriteArray1};
 use pyo3::create_exception;
@@ -14,7 +15,9 @@ use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use stg_core::tables::TABLES_V0;
+use stg_core::math::Fx;
+use stg_core::tables::{Shooter, TABLES_V0, WorldTables, build_tables_v0};
+use stg_core::world::FIELD_HALF_W;
 use stg_rl::bundled;
 use stg_rl::env::{self, EndOn, EnvConfig, Start};
 use stg_rl::layout;
@@ -25,6 +28,51 @@ create_exception!(_native, CompileError, PyException);
 /// 编译好的只读镜像（Python 持有；多个 env 共享同一份 `Arc<EclImage>`）。
 #[pyclass]
 struct Image(env::Image);
+
+/// RL 经典机体的火力覆盖；编译一批卡时共享这份已绑定的内容表。
+#[pyclass(frozen)]
+struct ShotProfile(Arc<WorldTables>);
+
+#[pyfunction]
+fn parallel_shot_profile(
+    offsets_px: Vec<i16>,
+    damage: u16,
+    interval_frames: u16,
+) -> PyResult<ShotProfile> {
+    if damage == 0 || interval_frames == 0 || offsets_px.is_empty() {
+        return Err(PyValueError::new_err(
+            "damage, interval_frames and the number of lanes must be positive",
+        ));
+    }
+    // 留出自机在场地左右端的坐标余量，避免定点加法溢出。
+    if offsets_px
+        .iter()
+        .any(|&x| i32::from(x).abs() > i32::from(i16::MAX) - FIELD_HALF_W)
+    {
+        return Err(PyValueError::new_err(
+            "shot offset outside fixed-point range",
+        ));
+    }
+    let mut tables = build_tables_v0();
+    let shot = &mut tables.characters[1].shot;
+    let base = shot.sets[0][0][0];
+    let lanes: Box<[Shooter]> = offsets_px
+        .into_iter()
+        .map(|dx| Shooter {
+            dx: Fx::from_int(i32::from(dx)),
+            damage,
+            interval: interval_frames,
+            flags: stg_core::shots::SHOT_SINGLE_HIT,
+            ..base
+        })
+        .collect();
+    for tier in &mut shot.sets {
+        *tier = [lanes.clone(), lanes.clone()];
+    }
+    let tables = WorldTables::from_bytes(&tables.to_bytes())
+        .map_err(|e| PyValueError::new_err(format!("invalid shot profile: {e:?}")))?;
+    Ok(ShotProfile(Arc::new(tables)))
+}
 
 /// 从 dict 按固定键取一个可写一维数组；缺失 / dtype 不符 / 只读 / 已被借用 ⇒ `ValueError`
 /// （消息含键名）。
@@ -133,7 +181,7 @@ struct NativeVecEnv(vec_env::VecEnv);
 #[pymethods]
 impl NativeVecEnv {
     #[new]
-    #[pyo3(signature = (num_envs, threads, images, starts, frame_skip, max_frames, warmup_max, end_on, bullets_cap, seed, collision_mode="LEGACY", graze_enabled=true))]
+    #[pyo3(signature = (num_envs, threads, images, starts, frame_skip, max_frames, warmup_max, end_on, bullets_cap, seed, collision_mode="LEGACY", graze_enabled=true, force_enemy_invulnerable=None))]
     #[allow(clippy::too_many_arguments)] // Python 侧构造参数逐个显式，拆结构体反而绕
     fn new(
         num_envs: usize,
@@ -148,8 +196,15 @@ impl NativeVecEnv {
         seed: u64,
         collision_mode: &str,
         graze_enabled: bool,
+        force_enemy_invulnerable: Option<bool>,
     ) -> PyResult<Self> {
-        let images = images.into_iter().map(|i| i.0.clone()).collect();
+        let images = images
+            .into_iter()
+            .map(|image| match force_enemy_invulnerable {
+                Some(enabled) => image.0.clone().with_default_enemy_invulnerability(enabled),
+                None => image.0.clone(),
+            })
+            .collect();
         let starts = starts
             .into_iter()
             .map(|(image, mark, rank, weight)| Start {
@@ -307,10 +362,20 @@ fn bundled_sources(pack: &str) -> PyResult<Vec<(String, String)>> {
 }
 
 /// 编译 ECL 源码单元 → 只读镜像；编译失败 ⇒ `CompileError`（消息含文件名 / 行列）。
-#[pyfunction]
-fn compile_sources(units: Vec<(String, String)>) -> PyResult<Image> {
-    env::compile(&units)
-        .map(Image)
+#[pyfunction(signature = (units, shot_profile=None, force_enemy_invulnerable_by_default=false))]
+fn compile_sources(
+    units: Vec<(String, String)>,
+    shot_profile: Option<&ShotProfile>,
+    force_enemy_invulnerable_by_default: bool,
+) -> PyResult<Image> {
+    let image = match shot_profile {
+        Some(profile) => env::compile_with_tables(&units, Arc::clone(&profile.0)),
+        None => env::compile(&units),
+    };
+    image
+        .map(|image| {
+            Image(image.with_default_enemy_invulnerability(force_enemy_invulnerable_by_default))
+        })
         .map_err(CompileError::new_err)
 }
 
@@ -318,6 +383,8 @@ fn compile_sources(units: Vec<(String, String)>) -> PyResult<Image> {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CompileError", m.py().get_type::<CompileError>())?;
     m.add_class::<Image>()?;
+    m.add_class::<ShotProfile>()?;
+    m.add_function(wrap_pyfunction!(parallel_shot_profile, m)?)?;
     m.add_class::<NativeVecEnv>()?;
     m.add_function(wrap_pyfunction!(hello, m)?)?;
     m.add_function(wrap_pyfunction!(layout_tables, m)?)?;

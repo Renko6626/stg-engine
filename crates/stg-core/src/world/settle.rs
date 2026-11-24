@@ -182,6 +182,7 @@ impl WorldBody {
             self.cancel_laser_index(h.passive as usize);
         }
         // ── 趟二 · 伤害 ──────────────────────────────────────────────────
+        let enemy_invulnerable = self.collision_rules.force_enemy_invulnerable();
         for k in 0..self.hits_len as usize {
             let h = self.hits[k];
             match h.row {
@@ -191,8 +192,15 @@ impl WorldBody {
                     if !self.enemies.is_alive(e) || self.enemies.flags[e] & ENEMY_DYING != 0 {
                         continue; // 悬垂 / overkill
                     }
-                    if self.enemies.invuln[e] != 0 || !self.shots.is_alive(s) {
+                    if enemy_invulnerable
+                        || self.enemies.invuln[e] != 0
+                        || !self.shots.is_alive(s)
+                        || self.shots.flags[s] & crate::shots::SHOT_SPENT != 0
+                    {
                         continue; // 无敌帧跳伤害；悬垂弹跳过
+                    }
+                    if self.shots.flags[s] & crate::shots::SHOT_SINGLE_HIT != 0 {
+                        self.shots.flags[s] |= crate::shots::SHOT_SPENT;
                     }
                     let dmg = self.shots.damage[s];
                     // 命中事实（表现层消费：火花/音效/伤害数字）。坐标取**自机弹**当帧位置
@@ -215,7 +223,8 @@ impl WorldBody {
                     if !self.enemies.is_alive(e) || self.enemies.flags[e] & ENEMY_DYING != 0 {
                         continue; // 悬垂 / overkill
                     }
-                    if self.enemies.invuln[e] != 0 || !self.fields.is_alive(f) {
+                    if enemy_invulnerable || self.enemies.invuln[e] != 0 || !self.fields.is_alive(f)
+                    {
                         continue; // 无敌帧跳伤害（收集时不查、结算时判）
                     }
                     self.damage_enemy(e, self.fields.dmg_per_frame[f], tables);
@@ -560,6 +569,7 @@ mod tests {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         });
         // 弹静止、贴着自机 → 连跑 3 帧，graze 只 +1（grazed_by 逐弹一次）
@@ -914,6 +924,63 @@ mod tests {
         w.body.collide(&crate::tables::TABLES_V0);
         w.body.settle(&crate::tables::TABLES_V0);
         assert_eq!(w.body.enemies.hp[ei], 3); // 5 - 2
+    }
+
+    #[test]
+    fn forced_enemy_invulnerability_blocks_damage_without_spending_shot() {
+        use crate::events::EVT_SHOT_HIT_ENEMY;
+        use crate::field::{FIELD_DAMAGE, FieldInit};
+        use crate::shots::{SHOT_SINGLE_HIT, SHOT_SPENT, ShotInit};
+
+        for forced in [false, true] {
+            let rules =
+                crate::collision::CollisionRules::default().with_force_enemy_invulnerable(forced);
+            let mut w = crate::step::World::new_with_rules(1, rules);
+            let e = spawn_enemy(&mut w, 0, 100, 50);
+            w.body.set_enemy_invuln(e, 0);
+            let s = w.body.create_player_shot(ShotInit {
+                x: Fx::ZERO,
+                y: Fx::from_int(100),
+                vx: Fx::ZERO,
+                vy: Fx::ZERO,
+                damage: 7,
+                radius: Fx::from_int(4),
+                sprite: 0,
+                owner: 0,
+                flags: SHOT_SINGLE_HIT,
+            });
+            w.body.create_field(FieldInit {
+                x: Fx::ZERO,
+                y: Fx::from_int(100),
+                radius: Fx::from_int(20),
+                dmg_per_frame: 2,
+                life: 1,
+                owner: 0,
+                flags: FIELD_DAMAGE,
+            });
+
+            #[cfg(debug_assertions)]
+            {
+                w.body.phase_guard = PH_COLLIDE;
+            }
+            w.body.collide(&crate::tables::TABLES_V0);
+            w.body.settle(&crate::tables::TABLES_V0);
+            let ei = w.body.enemies.get(e).unwrap();
+            let si = w.body.shots.get(s).unwrap();
+            assert_eq!(w.body.enemies.hp[ei], if forced { 50 } else { 41 });
+            assert_eq!(w.body.shots.flags[si] & SHOT_SPENT != 0, !forced);
+            assert_eq!(
+                w.frame_events()
+                    .iter()
+                    .any(|event| event.kind == EVT_SHOT_HIT_ENEMY),
+                !forced,
+            );
+
+            if forced {
+                w.body.kill_enemy_by_handle(e, &crate::tables::TABLES_V0);
+                assert_ne!(w.body.enemies.flags[ei] & crate::enemy::ENEMY_DYING, 0);
+            }
+        }
     }
 
     /// 行 5 判别几何：拾取半径 16 + graze 16 = 32——道具距自机 30 拾、34 不拾（非圆心重合）。

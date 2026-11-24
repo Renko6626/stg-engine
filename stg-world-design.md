@@ -354,6 +354,7 @@ define_pool! {
 | `radius` | Fx | 判定半径（appearance 默认，可覆盖） |
 | `delay` | u8 | 出现延迟帧：ZUN"发光膨胀预告"期——**不移动、不判定、变换不走、只递减 delay** |
 | `life` | u16 | 寿命帧；`0xFFFF` = 无限 |
+| `offscreen_keep_left` | u16 | 屏外保活倒计时；积分先减1，0恢复越界回收，不影响寿命与消弹（ENGINE_VER35） |
 | `flags` | u8 | POLAR_FX / CART_FX / 已清除 / 反弹计数(2位) / 保留 |
 | `grazed_by` | u8 | 每自机一位的擦弹掩码（逐弹一次语义） |
 | `transform_head` | u16 | 变换段索引；`0xFFFF` = 哑弹 |
@@ -622,7 +623,7 @@ cleanup（相位9）同帧回收，次帧 collide（相位6）根本看不到任
 
 | 项 | 容量 | 单价 | 小计 |
 |---|---|---|---|
-| 弹池 | 8192 | ~54 B | ~450 KB |
+| 弹池 | 8192 | 58 B（含屏外保活u16） | 492,544 B（含gen/alive，ENGINE_VER35） |
 | 变换段池 | 2048 段 × 16 槽 | 12 B/槽，另4 B/段程序状态 | 401,664 B |
 | 自机弹池 | 1024 | ~28 B | 29 KB |
 | 敌人池 | 256 | **165 B**（ENGINE_VER27：含每敌4个 `i32` 与8个 `Fx` 脚本共享槽，+48 B/敌；前序 `dx/dy` 等字段在内） | **42 784 B ≈ 41.8 KiB**（含 gen/alive） |
@@ -635,9 +636,9 @@ cleanup（相位9）同帧回收，次帧 collide（相位6）根本看不到任
 | frame_events | 512 × 24 B | | 12 KB |
 | reqs | 256 × 28 B | | 7 KB |
 | 自机×2 / boss_ui×2 / spells×2（符卡计器槽，36 B/槽，2026-07-24；含刀 2 加的 epoch 代际戳）/ spell_seq×2 / signals×8 / 表现锚点四字段（bgm_id/bg_id/bg_phase u16 + bg_phase_frame u32，10 B，2026-07-25 整局流程刀）/ freeze_left（时停倒计时 [u16;2]，4 B，2026-09-03 自机能力刀）/ RNG / 帧计数 / 诊断计数器 | | | <1 KB |
-| **World 总计** | | | **1 328 720 B ≈ 1.27 MiB**（ENGINE_VER28；WorldBody 1 078 808 B） |
+| **World 总计** | | | **1 345 104 B ≈ 1.28 MiB**（ENGINE_VER35；WorldBody 1 095 192 B） |
 
-16 帧快照环 ≈ 20.3 MiB（环归回滚调度器所有，非 stg-world 财产）。
+16 帧快照环 ≈ 20.5 MiB（环归回滚调度器所有，非 stg-world 财产）。
 
 ## D11 快照与校验和
 
@@ -758,7 +759,7 @@ cleanup（相位9）同帧回收，次帧 collide（相位6）根本看不到任
 
 12. **§4.2-4.4（M1 落地，2026-07-18）**：ECL VM 草案全部落地并有修订——容量校准（求值栈
     64→**32**、任务池 512→**256**、`CallFrame` 缩为裸 `ret_pc`）；双层指令预算（任务 1024 +
-    全局 65536/帧）**超限杀任务**；locals 任务全局共享（sub 无帧窗口）；rank=脚本变量（globals
+    全局 65536/帧）**超限杀任务**（此处保留历史裁决；ENGINE_VER33起任务预算4096，全局仍65536）；locals 任务全局共享（sub 无帧窗口）；rank=脚本变量（globals
     槽）；`spawn_task_now` 维持不实现；§10.7（shooter locals 容量）**关闭**——64 字实证够用
     （彩虹风铃卡：xform 暂存 + 计数器 + 累积角共存无压力）。速查表 `docs/ecl-ops.md`。
 

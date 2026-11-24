@@ -79,6 +79,30 @@ impl Checker<'_, '_> {
     ) -> BTreeMap<String, XformProgramInit> {
         let mut result = BTreeMap::new();
         for def in &prog.xformdefs {
+            for source in &def.slots {
+                if matches!(source.op_name.as_str(), "wait" | "offscreen_keep")
+                    && let Some(arg) = source.args.first()
+                    && let Ok((ty, _)) = crate::lang::const_eval::evaluate(arg, &self.consts)
+                    && ty != ast::Ty::Int
+                {
+                    self.err(
+                        source.span,
+                        format!("xform {} 帧数必须是 int", source.op_name),
+                    );
+                }
+                if source.op_name == "loop" {
+                    let count = source
+                        .args
+                        .get(1)
+                        .and_then(|arg| crate::lang::const_eval::evaluate(arg, &self.consts).ok());
+                    if !matches!(count, Some((ast::Ty::Int, value)) if value >= 0) {
+                        self.err(
+                            source.span,
+                            "xform loop 次数必须是非负编译期整数常量".into(),
+                        );
+                    }
+                }
+            }
             // Existing zero-argument constant definitions retain their exact raw ABI.
             if def.params.is_empty()
                 && def

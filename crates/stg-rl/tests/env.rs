@@ -107,6 +107,18 @@ fn validate_rejects_bad_config() {
 }
 
 #[test]
+fn rejects_custom_table_after_content_changes_without_rebinding_hash() {
+    use stg_core::math::Fx;
+    use stg_core::tables::{TABLES_V0, WorldTables};
+
+    let mut table = WorldTables::from_bytes(&TABLES_V0.to_bytes()).unwrap();
+    table.characters[1].hit_radius = Fx::from_int(3);
+    let error = compile_with_tables(&[("t.ecl".into(), IDLE.into())], Arc::new(table))
+        .expect_err("changed content must be bound to its own hash");
+    assert!(error.contains("哈希"));
+}
+
+#[test]
 fn character_is_classic_kit() {
     let c = Arc::new(cfg(vec![img(IDLE)], vec![]));
     let env = Env::new(c, 0, Arc::new(BootCache::new()));

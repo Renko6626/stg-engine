@@ -126,11 +126,32 @@ impl World {
         rules: crate::collision::CollisionRules,
         image: &crate::ecl::image::EclImage,
     ) -> Result<Box<World>, crate::ecl::binding::TaskStartError> {
+        Self::new_game_at_with_tables_and_rules(
+            seed,
+            rank,
+            start,
+            loadout,
+            &crate::tables::TABLES_V0,
+            rules,
+            image,
+        )
+    }
+
+    /// 与 `new_game_at_with_rules` 同一开局流程，角色与默认世界从指定表初始化。
+    /// `start_main` 校验镜像绑定的表哈希。
+    pub fn new_game_at_with_tables_and_rules(
+        seed: u64,
+        rank: i32,
+        start: i32,
+        loadout: crate::player::Loadout,
+        tables: &crate::tables::WorldTables,
+        rules: crate::collision::CollisionRules,
+        image: &crate::ecl::image::EclImage,
+    ) -> Result<Box<World>, crate::ecl::binding::TaskStartError> {
         use crate::ecl::binding::TaskStartError;
         if !(crate::consts::RANK_EASY..=crate::consts::RANK_EXTRA).contains(&rank) {
             return Err(TaskStartError::RankOutOfRange { rank });
         }
-        let tables = &crate::tables::TABLES_V0;
         if loadout.character as usize >= tables.characters.len() {
             return Err(TaskStartError::InvalidCharacter(loadout.character));
         }
@@ -143,7 +164,7 @@ impl World {
         } else {
             None
         };
-        let mut w = World::new_with_rules(seed, rules);
+        let mut w = World::new_with_tables_and_rules(seed, tables, rules);
         w.body.players[0] = crate::player::PlayerState::spawn(
             loadout.character,
             &tables.characters[loadout.character as usize],
@@ -527,6 +548,7 @@ mod tests {
             transform_head: 0xFFFF,
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         }
     }
@@ -1126,6 +1148,7 @@ mod tests {
         let mut w = World::new(3);
         let seg = w.body.xforms.alloc().unwrap();
         w.body.xforms.seg_slots_mut(seg)[0].args[0] = 42;
+        w.body.bullets.offscreen_keep_left[0] = 200;
         let ck = w.checksum();
         let mut snap = World::new(3);
         w.copy_into(&mut snap);
@@ -1709,8 +1732,8 @@ mod tests {
     }
 
     /// M1 T2：全局预算横跨多任务升序饿死判别——`GLOBAL_BUDGET`(65536) 恰是
-    /// `TASK_BUDGET`(1024) 的 64 倍：64 个自跳转死循环任务各耗尽自己的 1024 上限、
-    /// 恰好吃满全局预算；第 65 个任务（canary）本帧连一条指令都不会执行——
+    /// `TASK_BUDGET`(4096) 的 16 倍：16 个自跳转死循环任务各耗尽自己的 4096 上限、
+    /// 恰好吃满全局预算；第 17 个任务（canary）本帧连一条指令都不会执行——
     /// **没轮到不是它的错**：不 Fault、状态原封不动，次帧满血重跑正常完成。
     #[test]
     fn global_budget_starves_across_tasks_same_frame_then_resumes_next() {
@@ -1728,11 +1751,11 @@ mod tests {
         );
         let mut w = World::new(1);
         let mut looper_indices = Vec::new();
-        for _ in 0..64 {
+        for _ in 0..16 {
             looper_indices.push(spawn_test(&mut w, &ecl, 0, (OWNER_STAGE, 0, 0)).unwrap());
         }
         let canary = spawn_test(&mut w, &ecl, 1, (OWNER_STAGE, 0, 0)).unwrap();
-        assert_eq!(canary as usize, 64, "canary 应落在第 65 号槽（升序分配）");
+        assert_eq!(canary as usize, 16, "canary 应落在第 17 号槽（升序分配）");
 
         step(
             &mut w,
@@ -1746,14 +1769,14 @@ mod tests {
             &crate::tables::TABLES_V0,
             &ecl,
             &InputFrame::empty(1),
-        ); // 64 个死循环各耗尽 1024，恰吃满 65536
+        ); // 16 个死循环各耗尽 4096，恰吃满 65536
         for &i in &looper_indices {
             assert!(
                 !w.tasks.is_alive(i as usize),
-                "死循环任务应在自己的 1024 上限处 Fault 被杀"
+                "死循环任务应在自己的 4096 上限处 Fault 被杀"
             );
         }
-        assert_eq!(w.body.diag.task_faults, 64, "64 个死循环各计一次 Fault");
+        assert_eq!(w.body.diag.task_faults, 16, "16 个死循环各计一次 Fault");
         assert!(
             w.tasks.is_alive(canary as usize),
             "canary 本帧没轮到，不该被杀"
@@ -2372,11 +2395,12 @@ mod tests {
         // ENGINE_VER26：任务插值并行数组新增53,248 B，WorldBody不变。
         // ENGINE_VER27：敌人共享脚本槽每敌48 B ×256，共12,288 B，WorldBody/World同步增加。
         // TaskPool derive覆盖checksum/save，copy_into已同步；D10预算见stg-world-design.md。
-        // 以下两值均为 `cargo test -p stg-core world_size_sentinel` 实测输出，非手算。
+        // ENGINE_VER35：offscreen_keep_left u16 ×8192新增16,384 B；define_pool覆盖copy/checksum/save。
+        // 尺寸由world_size_sentinel与pool_size_sentinel检查。
         #[cfg(debug_assertions)]
-        const EXPECTED: (usize, usize) = (1078808, 1328720);
+        const EXPECTED: (usize, usize) = (1095192, 1345104);
         #[cfg(not(debug_assertions))]
-        const EXPECTED: (usize, usize) = (1078808, 1328720);
+        const EXPECTED: (usize, usize) = (1095192, 1345104);
         assert_eq!(sizes, EXPECTED, "先按测试文档注释核对三件套,再更新哨兵数字");
     }
 
@@ -2403,9 +2427,9 @@ mod tests {
             ("xform", size_of::<crate::xform::XformSegPool>()),
             ("lasers", size_of::<crate::lasers::LaserPool>()),
         ];
-        // cap: bullets 8192 / enemies 256 / shots 1024 / items 1024 / fields 16 / xform 4096 / lasers 256
+        // cap: bullets 8192 / enemies 256 / shots 1024 / items 1024 / fields 16 / xform 2048 / lasers 256
         let expected = [
-            ("bullets", 476_160), // 56 B/弹 ×8192 + gen 16384 + alive 1024  ≈ 465 KiB（v2：+born_frame u32）
+            ("bullets", 492_544), // 58 B/弹 ×8192 + gen 16384 + alive 1024（offscreen_keep +2 B/弹）
             ("enemies", 42_784), // 165 B/敌 ×256 + gen 512 + alive 32 ≈ 41.8 KiB（共享脚本槽 +48 B/敌）
             ("shots", 28_800),
             ("items", 22_656), // 22 B/道具 ×1024 + gen 2048 + alive 128（F12：512→1024）
@@ -2442,11 +2466,16 @@ mod tests {
 
     #[test]
     fn engine_ver_anchored() {
+        // 38→39：活动血条修正会改变大血量阶段的世界校验和。
+        // 34→35：offscreen_keep新增每弹u16计时，池/World与存档均增加16,384 B。
+        // 33→34：xform同帧跳转、WAIT/GOTO及独立序列预算改变脚本行为，World布局保持。
+        // 32→33：用户明确授权单任务VM预算1024→4096，全局65536保持；
+        // 原1025..4096条指令任务由Fault变为可继续，模拟行为改变，须升版本。
         // 31→32：碰撞规则进状态/快照/回放，圆形判定与擦弹公式按模式分派。
         assert_eq!(
             crate::ENGINE_VER,
-            32,
-            "29→30：xform表达式新增rand，按三阶段消耗现有世界RNG，World布局不变。前一次28→29：新增六个双槽单值STEP，保持固定槽序写入与World布局。前一次27→28：xform 运行时表达式新增45056 B状态与202/653两个syscall，捕获及进入标记进checksum/save/copy。前一次26→27：敌人共享脚本槽新增12288 B状态及4个syscall。——前一次25→26：任务私有状态插值槽新增6个syscall及53248 B状态，进checksum/save/copy。bump 必须是有意识决定(评审 + 改本测试)——24→25：语义缓动补齐(2026-10-23)。\
+            39,
+            "37→38：按局敌人伤害免疫规则。35→37：射击表单次命中标记影响结算。29→30：xform表达式新增rand，按三阶段消耗现有世界RNG，World布局不变。前一次28→29：新增六个双槽单值STEP，保持固定槽序写入与World布局。前一次27→28：xform 运行时表达式新增45056 B状态与202/653两个syscall，捕获及进入标记进checksum/save/copy。前一次26→27：敌人共享脚本槽新增12288 B状态及4个syscall。——前一次25→26：任务私有状态插值槽新增6个syscall及53248 B状态，进checksum/save/copy。bump 必须是有意识决定(评审 + 改本测试)——24→25：语义缓动补齐(2026-10-23)。\
              追加22条曲线(编号8–29)，原本坏参数现在合法；旧0–7编码和表字节保持不变，World布局不变。\
              ——前一次23→24：激光池刀(2026-09-25，spec 2026-09-25-laser-pool-design.md)。\
              新增 LaserPool(cap 256)、相位 5 推进、碰撞行 9/10、syscall 族 8xx；校验和与存档载荷均变化，旧回放失效。\
@@ -2626,8 +2655,10 @@ mod tests {
                 &InputFrame::empty(f),
             );
         }
+        w.body.bullets.offscreen_keep_left[0] = 200;
         let bytes = w.save_bytes(&image);
         let w2 = World::load_bytes(&bytes, &crate::tables::TABLES_V0, &image).unwrap();
+        assert_eq!(w2.body.bullets.offscreen_keep_left[0], 200);
         assert_eq!(w2.checksum(), w.checksum(), "载入 == 从未离开");
         assert_eq!(w2.save_bytes(&image), bytes, "save→load→save 字节全等");
     }
@@ -2991,6 +3022,7 @@ mod tests {
                 transform_head: 0,
                 xform_wait: 0,
                 xform_next: 0,
+                offscreen_keep_left: 0,
                 born_frame: 0,
             },
             &[crate::xform::XformSlot {

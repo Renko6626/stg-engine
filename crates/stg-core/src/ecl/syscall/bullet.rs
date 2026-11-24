@@ -196,6 +196,7 @@ fn create_bullet_impl(task: &mut Task, ctx: &mut VmCtx, program: bool) -> Result
         transform_head: crate::xform::XFORM_NONE,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: ctx.body.frame,
     };
 
@@ -278,6 +279,7 @@ pub(super) fn sys_create_bullets_batch(task: &mut Task, ctx: &mut VmCtx) -> Resu
         transform_head: crate::xform::XFORM_NONE,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: ctx.body.frame,
     };
 

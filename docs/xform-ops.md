@@ -45,9 +45,12 @@
 | 43 | `STOP_FX` | — | — | 1 | 清两模式位（连续效果全停） | ✅ |
 | 44 | `STEP_ANG_VEL` | target (BAM/帧，i16 语义) | frames (低16) \| easing id (高8) | **2** | 缓动角速度，按有符号标量插值 | ✅ ENGINE_VER29 |
 | 45 | `STEP_ACCEL` | target (Fx raw/帧²) | 同上 | **2** | 缓动沿向加速度，写入时开 POLAR（清 CART） | ✅ ENGINE_VER29 |
-| 50 | `LOOP` | target_slot (0..16) | count | 1 | 游标跳回 target；count 语义见下 | ✅ |
+| 50 | `LOOP` | target_slot（合法操作／结束边界） | count | 1 | 计数跳转，同帧继续；表层`loop(label,n)` | ✅ ENGINE_VER34更新 |
 | 51 | `WAIT_SIGNAL` | ch (0..8) | — | 1 | 停驻等信号脉冲（边沿触发，"全场齐转向"） | ✅ M0-11b |
 | 52 | `BOUNCE_ARM` | walls 掩码（低 4 位：左/右/上/下） | n (≤3) | 1 | 反弹待命（场界折返镜像） | ✅ M0-11b |
+| 53 | `WAIT` | 等待帧数（0–65535） | — | 1 | 只暂停游标；表层`wait(n)` | ✅ ENGINE_VER34 |
+| 54 | `GOTO` | target_slot（合法操作／结束边界） | — | 1 | 无条件跳转，同帧继续；表层`goto label;` | ✅ ENGINE_VER34 |
+| 55 | `OFFSCREEN_KEEP` | 保活倒计时（0–65535） | — | 1 | 重设逐弹屏外保活，不阻塞游标；表层`offscreen_keep(n)` | ✅ ENGINE_VER35 |
 | 60 | `SPAWN_PATTERN` | pattern_id | Δangle | 1 | 按图样描述符表发一批子弹 | 📋 预留（随图样表另立一刀） |
 | 70 | `STEP_VX` | target (Fx raw/帧) | frames (低16) \| easing id (高8) | **2** | 缓动水平速度，保留 vy，回填 speed/angle，不切换运动模式 | ✅ ENGINE_VER29 |
 | 71 | `STEP_VY` | target (Fx raw/帧) | 同上 | **2** | 缓动垂直速度，保留 vx，回填 speed/angle，不切换运动模式 | ✅ ENGINE_VER29 |
@@ -68,22 +71,17 @@ STEP的第二参数仍是打包值：`frames + 65536 * EASE_QUART_OUT`。
 
 ## 关键语义（踩过坑的都在这）
 
-- **LOOP 计数**：`count = 0` 无限；`count = N` 循环体**总共执行 N 次**（不是跳 N 次）。
-  耗尽后永停 1、外层重入**不复活**——嵌套循环做不到，要复杂控制流去写任务弹（档三）。
-  护栏：每帧至多跳一次，`wait=0` 的循环体每帧恰推进一轮。
-- **LOOP 回跳会收缩"已发射区间"`[0, xform_next)`**（B10，看起来像 bug 的正确行为）：
-  活跃 STEP 的推进与 `BOUNCE_ARM` 的 walls 读取**都只扫这个区间**，而回跳把右界改小了。
-  于是跳过点之后的那些 op 在回跳当帧**暂时不存在**——活跃 STEP 冻结一帧（直到游标重新
-  走过它、重武装），`BOUNCE_ARM` 的 walls 读 0、反弹当帧失效（`flags` 里的**剩余次数
-  不受影响**，失效的只是"读得到哪面墙"）。确定且跨平台一致，是 spec 的字面执行；
-  **别把两处扫描的右界"顺手"改成扫全段**——walls 影响弹的轨迹，直接进校验和。
-  判别式测试：`world/transform.rs::loop_jump_shrinks_fired_region_so_bounce_walls_read_zero_for_one_frame`。
+- **LOOP计数**：count=0无限，count=N表示循环体总执行N次；耗尽后停在1，再进入同一指令不重置计数。计数存每颗弹自己的操作槽，无嵌套循环栈。
+- **GOTO/LOOP同帧继续**：ENGINE_VER34起跳转不附加一帧等待。每弹每帧4096条序列操作为上限，耗尽后终止序列并计一次contract_viol；不删除子弹。
+- **跳转与持续效果**：回跳不再缩小活跃STEP和已武装反弹的可见范围。STEP按已启动scratch推进，重新执行同一STEP时从当前值重启；反弹只读取实际执行过的ARM，跳过的槽不生效。
+- **WAIT**：只停游标，已有STEP及持续运动继续；0帧同帧续跑。帧数范围0–65535，非法值沿用bad-args诊断，不通过截断改变等待时间。已有槽wait字段仍表示操作后等待，表层不允许新控制指令另加@N。
+- **OFFSCREEN_KEEP**：只跳过屏外回收，寿命结束和消弹仍生效。执行后在当帧积分阶段递减，归零当帧恢复回收（N=1不保护本帧，N=200保护前199次更新）；0取消，重入重设。计时不依赖序列是否结束，delay及场景冻结时暂停。支持普通`@N`后置等待和三阶段参数求值；帧数越界沿用bad-args处理。
 - **模式位与游标正交**：连续效果（4x 族）是持久开关，游标只负责在排程点开/关/改参。
   "之字 + 加速" = 循环里 TURN + 开局一次 SET_ACCEL——单游标天然并发。
   40/41 互相兼容（同属 POLAR），与 42 互斥（置一清另一）。
 - **delay 期**（出现延迟）变换不走、不移动、不判定。
 - **失败语义**：创建时 >16 槽或含未知 op → `create_bullet_with_xform` **整体失败**返回
-  NULL（宁缺勿哑，弹和段都不产生）；段池满同。运行期撞未知 op / LOOP target 越界 →
+  NULL（宁缺勿哑，弹和段都不产生）；段池满同。运行期撞未知 op / GOTO或LOOP目标非法 →
   `contract_viol` 计数 + 该弹序列就地终止（弹本体照常飞）。
 - **序列终止 ≠ 弹死**：END 之后弹继续按当前状态飞；段随弹死（cleanup）才归还。
 - **信号边沿 + 脉冲窗口**：`WAIT_SIGNAL` 只放行"当帧新脉冲"（边沿，非电平）——`signals[ch] ==
@@ -154,7 +152,7 @@ STEP的第二参数仍是打包值：`frames + 65536 * EASE_QUART_OUT`。
 
 带参或动态声明使用共享只读程序。未标记动态参数在绑定时求值，`at_spawn`在出生时求值，`at_effect`每次进入操作时求值。具体值仍写入原args并执行现有操作。操作输入已知时校验动态通道、easing及外观；绑定失败保留旧发射器，出生失败不建弹，效果失败记contract_viol与BAD_ARGS并终止序列，弹保持最后有效运动状态。
 
-每段仍为16×12 B，新增独立4 B程序/进入状态。出生后需保留C个i32旧值时，段尾使用ceil(C/2)个数据槽：`M + ceil(C/2) <= 16`，M含操作与STEP scratch。数据槽头为END，首个数据槽兼作终止位置；LOOP目标不得进入scratch或其它数据槽。运行参数、LOOP计数和BOUNCE墙掩码不被借作捕获存储。
+每段仍为16×12 B，新增独立4 B程序/进入状态。出生后需保留C个i32旧值时，段尾使用ceil(C/2)个数据槽：`M + ceil(C/2) <= 16`，M含操作与STEP scratch。数据槽头为END，首个数据槽兼作终止位置；GOTO/LOOP目标不得进入scratch或捕获数据内部；自然END边界可作为出口。运行参数、LOOP计数和BOUNCE墙掩码不被借作捕获存储。
 
 `set_sprite(shape,color)`保留两个语义轴，允许分别在出生和效果时采样，组合前分别校验并拒绝图集空格。`set_shape/set_color`只查对应轴，继续允许部分设置落到空格；args[1]仍存表派生stride。动态路径向相位4传入中立WorldTables以验证外观，保留旧静态槽ABI。
 

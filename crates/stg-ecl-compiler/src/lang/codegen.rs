@@ -1394,6 +1394,102 @@ mod tests {
         assert_eq!(w.body.view().diag().task_faults, 0);
     }
 
+    #[test]
+    fn xform_control_labels_wait_and_loop_work_in_both_paths() {
+        for (decl, delay, reference) in [
+            ("X", "2", "X"),
+            ("X(delay: int)", "at_effect(delay)", "X(2)"),
+        ] {
+            let src = format!(
+                r#"
+                xformdef {decl} {{
+                    goto body;
+                    step_speed(99fx, 1);
+                    body:
+                    set_color(3);
+                    again:
+                    add_speed(1fx);
+                    wait({delay});
+                    loop(again, 3);
+                    wait(0);
+                    set_color(5);
+                    goto done;
+                    set_color(4);
+                    done:
+                }}
+                sub main() {{
+                    _ = fire(0, 0, 0fx, 100fx, 0fx, 0deg, {reference}, none);
+                    wait(1000);
+                }}
+            "#
+            );
+            for (frames, expected_speed, expected_color) in [(3, 1, 3), (20, 3, 5)] {
+                let world = run(&src, frames);
+                let view = world.body.view();
+                let bullets = view.bullets();
+                let i = bullets.iter_alive().next().unwrap();
+                assert_eq!(bullets.speed()[i].raw(), expected_speed << 16, "{decl}");
+                assert_eq!(bullets.sprite()[i], expected_color, "{decl}");
+                assert_eq!(view.diag().contract_viol, 0, "{decl}");
+                assert_eq!(view.diag().task_faults, 0, "{decl}");
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_keep_expires_and_supports_delayed_staged_parameters() {
+        for (decl, duration, reference) in [
+            ("X", "8", "X"),
+            ("X(n: int)", "n", "X(8)"),
+            ("X(n: int)", "at_spawn(n)", "X(8)"),
+            ("X(n: int)", "at_effect(n)", "X(8)"),
+        ] {
+            let src = format!(
+                r#"
+                xformdef {decl} {{ @1 offscreen_keep({duration}); set_color(3); }}
+                sub main() {{
+                    _ = fire(0, 0, 244fx, 100fx, 4fx, 0deg, {reference}, none);
+                    wait(1000);
+                }}
+            "#
+            );
+            let world = run(&src, 5);
+            let view = world.body.view();
+            let bullets = view.bullets();
+            let i = bullets.iter_alive().next().expect("offscreen protection");
+            assert!(bullets.x()[i].raw() > 256 << 16);
+            assert_eq!(bullets.sprite()[i], 3, "keep must not block set_color");
+            assert_eq!(view.diag().contract_viol, 0);
+            assert_eq!(run(&src, 20).body.view().bullets().iter_alive().count(), 0);
+        }
+    }
+
+    #[test]
+    fn xform_control_rejects_invalid_labels_counts_and_wait_prefixes() {
+        for body in [
+            "same: same: wait(1);",
+            "goto missing;",
+            "loop(missing, 2);",
+            "again: loop(again, $frame);",
+            "again: loop(again, -1);",
+            "again: loop(again, 1fx);",
+            "wait(1fx);",
+            "wait(at_effect(1fx));",
+            "offscreen_keep(1fx);",
+            "offscreen_keep(at_effect(1fx));",
+            "@0 wait(1);",
+            "again: @1 goto again;",
+            "again: @1 loop(again, 2);",
+        ] {
+            let src = format!("xformdef X {{ {body} }} sub main() {{}}");
+            assert!(crate::lang::compile(&src, "bad.ecl").is_err(), "{body}");
+        }
+        assert!(
+            crate::lang::compile("xformdef X(n: fx) { wait(n); } sub main() {}", "bad.ecl")
+                .is_err()
+        );
+    }
+
     // ── cast 往返 ───────────────────────────────────────────────────────
 
     #[test]

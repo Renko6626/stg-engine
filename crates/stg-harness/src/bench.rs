@@ -119,6 +119,7 @@ fn bench_ladder(name: &str, target: usize, with_xform: bool, frames: u32, print:
         transform_head: 0xFFFF,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: 0,
     };
     let seq = [XformSlot {
@@ -196,6 +197,7 @@ fn bench_mix(frames: u32) {
         transform_head: 0xFFFF,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: 0,
     };
     let enemy = |x: i32| EnemyInit {
@@ -617,7 +619,7 @@ mod tests {
     /// ① `ecl 任务 256`：任务池必须**恰好**被填满并保持住。
     ///
     /// 判别力：`TASK_CAP` 是 256，入口任务自己占 1 槽 ⇒ 255 个 drone。若 `bench.ecl` 把
-    /// 数量写成 256（多一个）、或某一帧的 `spawn` 撞破 1024 条指令预算，这里立刻红。
+    /// 数量写成 256（多一个）、或某一帧的 `spawn` 撞破 4096 条指令预算，这里立刻红。
     #[test]
     fn bench_tasks_saturates_task_pool_and_holds() {
         let (alive, faults, _) = run_bench_entry("bench_tasks", 300);

@@ -27,7 +27,6 @@ use crate::profile::{BatchProfile, ObservationProfile, WorkProfile, elapsed, sta
 use rayon::prelude::*;
 use std::sync::Arc;
 use stg_core::math::Fx;
-use stg_core::tables::TABLES_V0;
 
 /// `buffer_sizes` 的各字段长度（调用方按此分配，`check` 逐字段核对）。
 pub struct BufferSizes {
@@ -613,7 +612,7 @@ fn write_obs<const PROFILE: bool>(
     } = slot;
     let cap = bullets.len() / 30;
     let w = env.world();
-    encode::write_player(w, &TABLES_V0, player_row);
+    encode::write_player(w, env.tables(), player_row);
     *enemies_count = encode::write_enemies(w, enemies_rows) as i32;
     *phase = encode::phase_bits(w);
     *frame = w.frame();

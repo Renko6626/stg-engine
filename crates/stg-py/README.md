@@ -42,6 +42,16 @@ stg_rl.OFFSETS, stg_rl.STRIDES, stg_rl.EVENT_COLUMNS
 stg_rl.build_info()                              # {"version","engine_ver","tables_hash","git_sha"}
 ```
 
+经典训练机体可从 JSON 文件加载平行直射配置。例如
+`{"offsets_px": [-8, 8], "damage": 30, "interval_frames": 4}` 表示左右两路同步射击，每路单发 30 伤害。
+用 `profile = stg_rl.load_shot_profile(path)` 读一次，再传给
+`stg_rl.compile_dir(card_path, shot_profile=profile)`。`compile_bundled` 和 `compile_sources` 也接受同一参数。
+
+编译时可设置 `force_enemy_invulnerable_by_default=True`，让该镜像中的敌人免疫自机弹和伤害场。
+`VecEnv(force_enemy_invulnerable=None)` 默认沿用各镜像各自的设置，显式传布尔值则统一覆盖。
+脚本仍可控制敌人退出和关卡推进。
+各 P 档和高低速使用同一组发射器，每颗弹首次对可受伤敌人造成伤害后消失。省略参数时使用内建射击表。
+
 可传 `warn_bullet_overflow=True` 开启 `stg_rl` logger 的超限提醒，阈值为 `bullets_cap`。
 默认关闭；每个环境每局只提醒一次，同一批首次超限的环境合并成一条日志。自动或手动 reset
 后重新允许提醒。日志只报告观测截断，世界仍模拟全部弹；不改变输出、RNG 或模拟状态。

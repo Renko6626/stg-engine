@@ -410,7 +410,7 @@ impl WorldBody {
                     radius: shooter.radius,
                     sprite: shooter.sprite,
                     owner: i as u8,
-                    flags: 0,
+                    flags: shooter.flags & crate::shots::SHOT_SINGLE_HIT,
                 });
             }
         }

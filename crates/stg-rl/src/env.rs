@@ -19,7 +19,7 @@ use stg_core::input::{BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_UP, InputFrame};
 use stg_core::math::Fx;
 use stg_core::player::{LIFE_ALIVE, Loadout};
 use stg_core::step::{World, step as core_step};
-use stg_core::tables::TABLES_V0;
+use stg_core::tables::{TABLES_V0, WorldTables};
 
 use crate::layout::{ACTION_MASK, BULLETS_CAP_MAX};
 
@@ -35,20 +35,65 @@ pub const DONE_SEGMENT: u8 = 2;
 pub const DONE_TIMEOUT: u8 = 3;
 /// 预热重试上限（spec §4.2）：耗尽则 k = 0 开局。
 pub const MAX_WARMUP_RETRIES: u32 = 8;
+const RL_CHARACTER: u8 = 1;
 
-/// 编译好的只读镜像（多个 env 共享同一份 `Arc<EclImage>`）。
+/// 编译好的只读镜像及其绑定的模拟数据表，由各 env 共享。
 #[derive(Clone, Debug)]
-pub struct Image(pub(crate) Arc<EclImage>);
+pub struct Image {
+    ecl: Arc<EclImage>,
+    tables: Option<Arc<WorldTables>>,
+    default_enemy_invulnerability: bool,
+}
 
-/// 源码单元集（文件名 + 文本）→ 镜像。错误 = 各文件 `CompileError::render` 拼接。
+impl Image {
+    /// 编译、模拟和观测编码共同使用的表。
+    pub fn tables(&self) -> &WorldTables {
+        self.tables.as_deref().unwrap_or(&TABLES_V0)
+    }
+
+    /// 以该镜像开局时默认使敌人免疫自机弹和伤害场。
+    pub fn with_default_enemy_invulnerability(mut self, enabled: bool) -> Self {
+        self.default_enemy_invulnerability = enabled;
+        self
+    }
+}
+
+/// 源码单元集（文件名 + 文本）→ 使用内建表的镜像。错误 = 各文件 `CompileError::render` 拼接。
 pub fn compile(units: &[(String, String)]) -> Result<Image, String> {
-    let image = stg_ecl_compiler::lang::compile_units(units).map_err(|errs| {
-        errs.iter()
-            .map(|(file, e)| e.render(file))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-    Ok(Image(Arc::new(image)))
+    compile_image(units, None)
+}
+
+/// 编译并绑定自定义数据表。表应通过 `WorldTables::from_bytes` 加载，确保内容与哈希一致。
+pub fn compile_with_tables(
+    units: &[(String, String)],
+    tables: Arc<WorldTables>,
+) -> Result<Image, String> {
+    if !tables.validate() {
+        return Err("WorldTables 内容无效".to_string());
+    }
+    if !tables.has_valid_content_hash() {
+        return Err("WorldTables 内容与哈希不匹配，请用 WorldTables::from_bytes 加载".to_string());
+    }
+    compile_image(units, Some(tables))
+}
+
+fn compile_image(
+    units: &[(String, String)],
+    tables: Option<Arc<WorldTables>>,
+) -> Result<Image, String> {
+    let bound_tables = tables.as_deref().unwrap_or(&TABLES_V0);
+    let image =
+        stg_ecl_compiler::lang::compile_units_for_table(units, bound_tables).map_err(|errs| {
+            errs.iter()
+                .map(|(file, e)| e.render(file))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+    Ok(Image {
+        ecl: Arc::new(image),
+        tables,
+        default_enemy_invulnerability: false,
+    })
 }
 
 /// 一个采样起点：`image` = `EnvConfig.images` 下标，`mark` = 中段启动标记（0 = 从头）。
@@ -121,7 +166,17 @@ pub fn validate(cfg: &EnvConfig) -> Result<(), String> {
         if !(stg_core::consts::RANK_EASY..=stg_core::consts::RANK_EXTRA).contains(&s.rank) {
             return Err(format!("start {i} rank {} 越界", s.rank));
         }
-        if s.mark != 0 && image.0.resolve_mark(s.mark).is_none() {
+        if image
+            .tables()
+            .characters
+            .get(RL_CHARACTER as usize)
+            .is_none()
+        {
+            return Err(format!(
+                "start {i} 的 WorldTables 缺少训练角色 {RL_CHARACTER}"
+            ));
+        }
+        if s.mark != 0 && image.ecl.resolve_mark(s.mark).is_none() {
             return Err(format!("start {i} mark {} 在镜像标记表中查无", s.mark));
         }
     }
@@ -191,7 +246,8 @@ fn has_segment_end(events: &[Event]) -> bool {
 }
 
 /// 预热随机游走（spec §4.2）：跑 `k` 帧，中途死亡 / 段落结束返回 `false`（触发重试）。
-fn warmup_walk(world: &mut World, image: &EclImage, seed: u64, k: u64) -> bool {
+fn warmup_walk(world: &mut World, image: &Image, seed: u64, k: u64) -> bool {
+    let tables = image.tables();
     let mut r = splitmix64(seed ^ 0xB7);
     let mut left = k;
     while left > 0 {
@@ -202,7 +258,7 @@ fn warmup_walk(world: &mut World, image: &EclImage, seed: u64, k: u64) -> bool {
         while in_seg < seg && left > 0 {
             let mut input = InputFrame::empty(world.frame());
             input.actions[0].buttons = dir;
-            core_step(world, &TABLES_V0, image, &input);
+            core_step(world, tables, &image.ecl, &input);
             left -= 1;
             in_seg += 1;
             if world.view().players()[0].life_state != LIFE_ALIVE
@@ -259,7 +315,7 @@ impl BootCache {
     }
 
     /// 取该起点的模板（`Arc` 共享，零拷贝）；未命中则用
-    /// `new_game_at(0, rank, mark, Loadout{character:1,..}, image)` 生成并缓存。
+    /// 镜像绑定的表与指定的 rank、mark 生成并缓存。
     ///
     /// **锁内只做「查找 / 未命中生成 / clone Arc」，随即放锁**；调用方须已 `validate`
     /// （rank/mark/image 合法），否则 panic。
@@ -268,17 +324,23 @@ impl BootCache {
         {
             let mut map = self.templates.lock().unwrap();
             let tmpl = map.entry(key).or_insert_with(|| {
+                let image = &cfg.images[start.image];
+                let rules = cfg.collision_rules.with_force_enemy_invulnerable(
+                    cfg.collision_rules.force_enemy_invulnerable()
+                        || image.default_enemy_invulnerability,
+                );
                 Arc::new(
-                    World::new_game_at_with_rules(
+                    World::new_game_at_with_tables_and_rules(
                         0,
                         start.rank,
                         start.mark,
                         Loadout {
-                            character: 1,
+                            character: RL_CHARACTER,
                             ..Default::default()
                         },
-                        cfg.collision_rules,
-                        cfg.images[start.image].0.as_ref(),
+                        image.tables(),
+                        rules,
+                        &image.ecl,
                     )
                     .expect("new_game_at 失败：EnvConfig 未通过 validate()"),
                 )
@@ -373,6 +435,11 @@ impl Env {
         &self.world
     }
 
+    /// 当前局绑定的表，供观测编码读取角色参数。
+    pub fn tables(&self) -> &WorldTables {
+        self.cfg.images[self.cfg.starts[self.start_index].image].tables()
+    }
+
     /// 新一局（spec §4.2）：抽起点与 `episode_seed` → 模板 `copy_into` + `reseed` →
     /// 随机预热（死亡 / 段落结束则重试，上限 `MAX_WARMUP_RETRIES`；耗尽 k = 0 开局）。
     pub fn reset(&mut self) {
@@ -397,7 +464,7 @@ impl Env {
         }
         self.start_index = chosen;
         let start = self.cfg.starts[chosen].clone();
-        let image = &self.cfg.images[start.image].0;
+        let image = &self.cfg.images[start.image];
 
         let mut retry_ok = 0u32;
         for retry in 0..=MAX_WARMUP_RETRIES {
@@ -456,13 +523,14 @@ impl Env {
         let mut seg_hit = false;
         // 借 `self.cfg` 的镜像（不再每步 clone 一次 `Arc<EclImage>`）；与 `&mut self.world`
         // 是不同字段，借用不冲突。
-        let image = &self.cfg.images[self.cfg.starts[self.start_index].image].0;
+        let image = &self.cfg.images[self.cfg.starts[self.start_index].image];
+        let tables = image.tables();
 
         for _ in 0..self.cfg.frame_skip {
             let mut input = InputFrame::empty(self.world.frame());
             input.actions[0].buttons = action & ACTION_MASK;
             let core_start = start::<PROFILE>();
-            core_step(&mut self.world, &TABLES_V0, image, &input);
+            core_step(&mut self.world, tables, &image.ecl, &input);
             if PROFILE {
                 profile.core_step += elapsed(core_start);
                 profile.core_frames += 1;

@@ -41,6 +41,10 @@ pub const OP_STEP_ACCEL: u8 = 45;
 pub const OP_LOOP: u8 = 50;
 pub const OP_WAIT_SIGNAL: u8 = 51; // M0-11b
 pub const OP_BOUNCE_ARM: u8 = 52; // M0-11b
+pub const OP_WAIT: u8 = 53;
+pub const OP_GOTO: u8 = 54;
+/// Reset the offscreen-culling grace timer; movement/life ticks decrement it.
+pub const OP_OFFSCREEN_KEEP: u8 = 55;
 pub const OP_SPAWN_PATTERN: u8 = 60; // 预留（随图样描述符表另立一刀）
 pub const OP_STEP_VX: u8 = 70;
 pub const OP_STEP_VY: u8 = 71;
@@ -82,6 +86,9 @@ pub(crate) const fn op_implemented(op: u8) -> bool {
             | OP_STOP_FX
             | OP_LOOP
             | OP_WAIT_SIGNAL
+            | OP_WAIT
+            | OP_GOTO
+            | OP_OFFSCREEN_KEEP
             | OP_STEP_SPEED
             | OP_STEP_ANGLE
             | OP_STEP_ANG_VEL
@@ -254,6 +261,7 @@ mod tests {
             (40, 41, 42, 43)
         );
         assert_eq!((OP_LOOP, OP_WAIT_SIGNAL, OP_BOUNCE_ARM), (50, 51, 52));
+        assert_eq!((OP_WAIT, OP_GOTO, OP_OFFSCREEN_KEEP), (53, 54, 55));
         assert_eq!(OP_SPAWN_PATTERN, 60);
         assert_eq!((OP_STEP_ANG_VEL, OP_STEP_ACCEL), (44, 45));
         assert_eq!(
@@ -292,6 +300,9 @@ mod tests {
             OP_STOP_FX,
             OP_LOOP,
             OP_WAIT_SIGNAL,
+            OP_WAIT,
+            OP_GOTO,
+            OP_OFFSCREEN_KEEP,
             OP_BOUNCE_ARM,
         ];
         for op in 0..=255u8 {

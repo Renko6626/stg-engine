@@ -216,9 +216,7 @@ impl WorldBody {
                 }
             }
         }
-        if slot.op == OP_LOOP
-            && (!(0..16).contains(&slot.args[0]) || program.boundaries & (1 << slot.args[0]) == 0)
-        {
+        if matches!(slot.op, OP_LOOP | OP_GOTO) && !program.is_boundary(slot.args[0]) {
             return Err(XformEvalError::BadArgs);
         }
         self.xforms.seg_slots_mut(seg)[next as usize] = slot;
@@ -247,6 +245,10 @@ impl WorldBody {
             }
             OP_SET_SHAPE => values[0].is_some_and(|v| !shape_ok(v)),
             OP_SET_COLOR => values[0].is_some_and(|v| !color_ok(v)),
+            OP_WAIT | OP_OFFSCREEN_KEEP => {
+                values[0].is_some_and(|v| !(0..=u16::MAX as i32).contains(&v))
+            }
+            OP_LOOP => values[1].is_some_and(|v| v < 0),
             OP_WAIT_SIGNAL => {
                 values[0].is_some_and(|v| !(0..super::SIGNAL_CHANNELS as i32).contains(&v))
             }

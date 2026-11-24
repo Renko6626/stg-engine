@@ -244,6 +244,22 @@ fn per_card_hp_ratio_full_at_start() {
     );
 }
 
+#[test]
+fn large_phase_hp_ratio_tracks_damage_above_and_below_32768() {
+    let (mut w, boss) = world_with_boss(56_000);
+    assert!(
+        w.body
+            .spell_begin_internal(0, boss, 9, 1000, 1000, 0, 7_000)
+    );
+    let bi = w.body.enemies.get(boss).unwrap();
+    for remaining in [49_000, 48_940, 28_240, 1] {
+        w.body.enemies.hp[bi] = 7_000 + remaining;
+        w.body.settle_spells(&crate::tables::TABLES_V0);
+        let expected = i64::from(remaining) * 65_536 / 49_000;
+        assert_eq!(i64::from(w.body.boss_ui[0].hp_ratio.raw()), expected);
+    }
+}
+
 /// 多卡序判别（分母是 hp_start−thr 非 hp_max）：卡一 1000→600 收卡后，卡二从 600 血起
 /// hp_start=600（当刻值）→ 立刻满条 ratio=1.0；若误用 hp_max(1000) 会得 0.6，本测试判别之。
 #[test]

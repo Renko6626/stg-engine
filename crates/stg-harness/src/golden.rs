@@ -158,6 +158,7 @@ pub(crate) fn cmd_golden(rest: &[String]) -> ExitCode {
         transform_head: 0xFFFF,
         xform_wait: 0,
         xform_next: 0,
+        offscreen_keep_left: 0,
         born_frame: 0,
     };
 
@@ -233,6 +234,7 @@ pub(crate) fn cmd_golden(rest: &[String]) -> ExitCode {
                             transform_head: 0xFFFF,
                             xform_wait: 0,
                             xform_next: 0,
+                            offscreen_keep_left: 0,
                             born_frame: b.frame(),
                         });
                     }

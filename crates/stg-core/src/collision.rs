@@ -21,19 +21,22 @@ impl std::str::FromStr for CollisionMode {
     }
 }
 
+const GRAZE_ENABLED: u8 = 1 << 0;
+const FORCE_ENEMY_INVULNERABLE: u8 = 1 << 1;
+
 /// 字段用字节存储，保持 World 全零合法；外部通过构造函数传入合法配置。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, crate::checksum::Checksum)]
 pub struct CollisionRules {
     mode: u8,
-    graze_enabled: u8,
+    flags: u8,
 }
 
 impl CollisionRules {
     pub const fn new(mode: CollisionMode, graze_enabled: bool) -> Self {
         Self {
             mode: mode as u8,
-            graze_enabled: graze_enabled as u8,
+            flags: (graze_enabled as u8) * GRAZE_ENABLED,
         }
     }
 
@@ -46,14 +49,23 @@ impl CollisionRules {
     }
 
     pub const fn graze_enabled(self) -> bool {
-        self.graze_enabled != 0
+        self.flags & GRAZE_ENABLED != 0
     }
 
-    pub(crate) fn from_wire(mode: u8, graze_enabled: u8) -> Option<Self> {
-        (mode <= 1 && graze_enabled <= 1).then_some(Self {
-            mode,
-            graze_enabled,
-        })
+    /// 使本局的所有敌人免疫自机弹和伤害场。脚本仍可控制敌人的生命周期。
+    pub const fn with_force_enemy_invulnerable(mut self, enabled: bool) -> Self {
+        self.flags =
+            (self.flags & !FORCE_ENEMY_INVULNERABLE) | ((enabled as u8) * FORCE_ENEMY_INVULNERABLE);
+        self
+    }
+
+    pub const fn force_enemy_invulnerable(self) -> bool {
+        self.flags & FORCE_ENEMY_INVULNERABLE != 0
+    }
+
+    pub(crate) fn from_wire(mode: u8, flags: u8) -> Option<Self> {
+        (mode <= 1 && flags & !(GRAZE_ENABLED | FORCE_ENEMY_INVULNERABLE) == 0)
+            .then_some(Self { mode, flags })
     }
 }
 
@@ -65,7 +77,7 @@ impl Default for CollisionRules {
 
 impl SaveBytes for CollisionRules {
     fn write_bytes(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&[self.mode, self.graze_enabled]);
+        out.extend_from_slice(&[self.mode, self.flags]);
     }
 
     fn read_bytes(&mut self, r: &mut SaveReader<'_>) -> Result<(), LoadError> {

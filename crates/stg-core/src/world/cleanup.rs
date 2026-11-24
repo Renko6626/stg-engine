@@ -12,7 +12,7 @@ use crate::enemy::ENEMY_DYING;
 use crate::math::Fx;
 
 impl WorldBody {
-    /// 冻结分支（玩法刀）：只收带 `BULLET_CLEARED` 的弹，写 `VANISH_CLEARED`（冻结中弹不动，必在场内），
+    /// 冻结分支（玩法刀）：只收带 `BULLET_CLEARED` 的弹，场内写 `VANISH_CLEARED`，
     /// 释放 xform 段。寿命/越界/自机弹/敌/道具/作用区一律留到解冻。
     fn cleanup_stop_touched(&mut self) {
         let nw = self.bullets.alive.len();
@@ -24,12 +24,14 @@ impl WorldBody {
                 if self.bullets.flags[i] & crate::bullets::BULLET_CLEARED == 0 {
                     continue;
                 }
-                self.push_vanished(
-                    self.bullets.x[i],
-                    self.bullets.y[i],
-                    self.bullets.sprite[i],
-                    crate::events::VANISH_CLEARED,
-                );
+                if !Self::out_of_bounds(self.bullets.x[i], self.bullets.y[i]) {
+                    self.push_vanished(
+                        self.bullets.x[i],
+                        self.bullets.y[i],
+                        self.bullets.sprite[i],
+                        crate::events::VANISH_CLEARED,
+                    );
+                }
                 if self.bullets.transform_head[i] != crate::xform::XFORM_NONE {
                     self.xforms.free(self.bullets.transform_head[i]);
                 }
@@ -68,7 +70,7 @@ impl WorldBody {
                 let life_out = self.bullets.life[i] != 0xFFFF && self.bullets.life[i] == 0;
                 let cleared = self.bullets.flags[i] & crate::bullets::BULLET_CLEARED != 0;
                 let oob = Self::out_of_bounds(self.bullets.x[i], self.bullets.y[i]);
-                let dead = life_out || cleared || oob;
+                let dead = life_out || cleared || (oob && self.bullets.offscreen_keep_left[i] == 0);
                 if dead {
                     // `vanished`（表现契约 v2 §3.4）：只记场内的两种死因，越界不记（屏外没有
                     // 淡出可画）。同时越界又寿尽/被清的弹按越界处置——它已经在屏外。
@@ -93,14 +95,16 @@ impl WorldBody {
                 }
             }
         }
-        // 自机弹越界回收
+        // 自机弹越界或已命中回收
         let nw = self.shots.alive.len();
         for w in 0..nw {
             let mut bits = self.shots.alive[w];
             while bits != 0 {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if Self::out_of_bounds(self.shots.x[i], self.shots.y[i]) {
+                if self.shots.flags[i] & crate::shots::SHOT_SPENT != 0
+                    || Self::out_of_bounds(self.shots.x[i], self.shots.y[i])
+                {
                     self.shots.free_index(i);
                 }
             }
@@ -255,6 +259,7 @@ mod tests {
             transform_head: 0xFFFF, // 被覆写，值无关
             xform_wait: 0,
             xform_next: 0,
+            offscreen_keep_left: 0,
             born_frame: 0,
         };
         let h = w.body.create_bullet_with_xform(init, &seq);

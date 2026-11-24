@@ -14,22 +14,15 @@ fn decay_bonus(now: u32, floor: u32, dec: u32) -> u32 {
     now.saturating_sub(dec).max(floor)
 }
 
-/// 逐卡血条比例（真定点除，钳 `[0,1]`）：分母 = `hp_start − hp_threshold`（**非** `hp_max`——
-/// 多卡序里每张卡的满条起点是"这张卡开始时的 hp"，见 spec §9-6 判别）。分母 ≤0（退化：
-/// threshold==hp_start）视为满条，避免除零/负比例。
+/// 当前阶段剩余可削血量的比例。HP 差值在整数域计算，只有 [0, 1] 的结果转为 Q16.16。
 fn hp_ratio(hp: i32, hp_start: i32, hp_threshold: i32) -> Fx {
-    let denom = hp_start - hp_threshold;
-    if denom <= 0 {
+    let threshold = i64::from(hp_threshold);
+    let span = i64::from(hp_start) - threshold;
+    if span <= 0 {
         return Fx::ONE;
     }
-    let r = Fx::from_int(hp - hp_threshold) / Fx::from_int(denom);
-    if r.raw() < 0 {
-        Fx::ZERO
-    } else if r.raw() > Fx::ONE.raw() {
-        Fx::ONE
-    } else {
-        r
-    }
+    let remaining = (i64::from(hp) - threshold).clamp(0, span);
+    Fx::from_raw((remaining * i64::from(Fx::ONE.raw()) / span) as i32)
 }
 
 impl WorldBody {

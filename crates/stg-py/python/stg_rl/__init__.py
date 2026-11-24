@@ -13,10 +13,11 @@ SB3 SubprocVecEnv / make_vec_env —— 那会把整个 env 复制进子进程�
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import logging
 import numpy as np
 from . import _native
-from ._native import CompileError, Image, build_info, bundled_sources, event_columns
+from ._native import CompileError, Image, ShotProfile, build_info, bundled_sources, event_columns
 
 EVENT_COLUMNS = tuple(event_columns())
 STRIDES = {name: stride for name, stride, _ in _native.layout_tables()}
@@ -35,19 +36,52 @@ def hello(bullets_cap: int = 1024) -> str:
     return _native.hello(bullets_cap)
 
 
-def compile_sources(units) -> Image:
-    return _native.compile_sources([(str(n), str(s)) for n, s in units])
+def load_shot_profile(path) -> ShotProfile:
+    """读取经典训练机体的平行直射 JSON 配置。弹速、半径沿用内建直射弹。"""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.keys() != {"offsets_px", "damage", "interval_frames"}:
+        raise ValueError(f"{path}: expected offsets_px, damage and interval_frames")
+    offsets = data["offsets_px"]
+    if (not isinstance(offsets, list) or any(type(x) is not int for x in offsets)
+            or type(data["damage"]) is not int or type(data["interval_frames"]) is not int):
+        raise ValueError(f"{path}: shot offsets, damage and interval must be integers")
+    try:
+        return _native.parallel_shot_profile(**data)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
-def compile_dir(path) -> Image:
+def compile_sources(
+    units, *, shot_profile: ShotProfile | None = None,
+    force_enemy_invulnerable_by_default: bool = False,
+) -> Image:
+    return _native.compile_sources(
+        [(str(n), str(s)) for n, s in units], shot_profile, force_enemy_invulnerable_by_default,
+    )
+
+
+def compile_dir(
+    path, *, shot_profile: ShotProfile | None = None,
+    force_enemy_invulnerable_by_default: bool = False,
+) -> Image:
     files = sorted(Path(path).glob("*.ecl"), key=lambda p: p.name)
     if not files:
         raise ValueError(f"no .ecl files in {path}")
-    return compile_sources([(p.name, p.read_text(encoding="utf-8")) for p in files])
+    return compile_sources(
+        [(p.name, p.read_text(encoding="utf-8")) for p in files],
+        shot_profile=shot_profile,
+        force_enemy_invulnerable_by_default=force_enemy_invulnerable_by_default,
+    )
 
 
-def compile_bundled(pack: str = "game") -> Image:
-    return compile_sources(bundled_sources(pack))
+def compile_bundled(
+    pack: str = "game", *, shot_profile: ShotProfile | None = None,
+    force_enemy_invulnerable_by_default: bool = False,
+) -> Image:
+    return compile_sources(
+        bundled_sources(pack), shot_profile=shot_profile,
+        force_enemy_invulnerable_by_default=force_enemy_invulnerable_by_default,
+    )
 
 
 @dataclass
@@ -120,7 +154,8 @@ class VecEnv:
     def __init__(self, num_envs: int, threads: int, images: dict, starts: list, frame_skip: int = 1,
                  max_frames: int = 3600, warmup_max: int = 120, end_on=_END_ON, bullets_cap: int = 1024,
                  seed: int = 0, buffers: dict | None = None, *, warn_bullet_overflow: bool = False,
-                 collision_mode: str = "LEGACY", graze_enabled: bool = True):
+                 collision_mode: str = "LEGACY", graze_enabled: bool = True,
+                 force_enemy_invulnerable: bool | None = None):
         # `usize`/`u64` 参数对负数在 Rust 侧抛 OverflowError；按 spec §3 先在包装层拦成 ValueError。
         for name, v in (("num_envs", num_envs), ("threads", threads), ("frame_skip", frame_skip),
                         ("max_frames", max_frames), ("warmup_max", warmup_max),
@@ -136,7 +171,7 @@ class VecEnv:
             num_envs, threads, [images[k] for k in names],
             [(names.index(s.image), s.mark, s.rank, float(s.weight)) for s in starts],
             frame_skip, max_frames, warmup_max, list(end_on), bullets_cap, seed,
-            collision_mode, graze_enabled)
+            collision_mode, graze_enabled, force_enemy_invulnerable)
         self.buffers = buffers if buffers is not None else alloc_buffers(num_envs, bullets_cap, backend="numpy")
         self._flat = _flat_numpy(self.buffers, num_envs, bullets_cap)
         # Host-only diagnostics: no allocation or array scan per step when disabled.

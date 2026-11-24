@@ -4,6 +4,11 @@
 use crate::define_pool;
 use crate::math::Fx;
 
+/// 普通直射弹在第一次有效命中后消失；未设置时沿用贯穿行为。
+pub const SHOT_SINGLE_HIT: u8 = 1;
+/// 相位 7 已消耗，跳过本帧其余命中，相位 9 回收。
+pub(crate) const SHOT_SPENT: u8 = 2;
+
 define_pool! {
     Shot, cap = 1024,
     fields {

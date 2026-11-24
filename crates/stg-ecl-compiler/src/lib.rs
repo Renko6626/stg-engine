@@ -1256,7 +1256,7 @@ mod tests {
         let mut w = World::new(1);
         let _ = w.start_main(&image).expect("start_main 应成功");
 
-        // 出生帧跳过；次帧首跑——无 WAIT，一次 exec 应跑到 END（3 次迭代远小于 1024 预算）。
+        // 出生帧跳过；次帧首跑——无 WAIT，一次 exec 应跑到 END（3 次迭代远小于 4096 预算）。
         step(&mut w, &TABLES_V0, &image, &InputFrame::empty(0));
         step(&mut w, &TABLES_V0, &image, &InputFrame::empty(1));
 

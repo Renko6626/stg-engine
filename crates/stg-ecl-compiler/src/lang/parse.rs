@@ -327,13 +327,38 @@ impl<'s> Parser<'s> {
         }
         self.expect(TokenKind::LBrace, "期待 '{'")?;
         let mut slots = Vec::new();
+        let mut labels = std::collections::BTreeMap::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if let TokenKind::Ident(name) = self.peek_kind().clone()
+                && self.peek_kind_at(1) == Some(&TokenKind::Colon)
+            {
+                let label_span = self.current_span();
+                self.advance();
+                self.advance();
+                let target = crate::lang::xform_map::physical_len(&slots);
+                if labels.insert(name.clone(), target).is_some() {
+                    self.push_error(label_span, format!("xform 标签 '{name}' 重复定义"));
+                }
+                continue;
+            }
             match self.parse_xf_slot() {
                 Ok(s) => slots.push(s),
                 Err(()) => self.recover(),
             }
         }
         self.expect(TokenKind::RBrace, "期待 '}'")?;
+        for slot in &mut slots {
+            if matches!(slot.op_name.as_str(), "goto" | "loop") {
+                let Some(Expr::Var(label, _)) = slot.args.first() else {
+                    self.push_error(slot.span, "xform goto/loop 目标必须是标签名".into());
+                    continue;
+                };
+                match labels.get(label) {
+                    Some(target) => slot.args[0] = Expr::IntLit(*target as i32),
+                    None => self.push_error(slot.span, format!("未知的 xform 标签 '{label}'")),
+                }
+            }
+        }
         Ok(XformDef {
             name,
             params,
@@ -345,7 +370,8 @@ impl<'s> Parser<'s> {
     /// `[@wait] op_name(args);`（计划 Global Constraints 选定的 wait 前缀语法）。
     fn parse_xf_slot(&mut self) -> Result<XfSlotLit, ()> {
         let span = self.current_span();
-        let wait: u16 = if *self.peek_kind() == TokenKind::At {
+        let has_wait_prefix = *self.peek_kind() == TokenKind::At;
+        let wait: u16 = if has_wait_prefix {
             self.advance();
             match self.peek_kind().clone() {
                 TokenKind::IntLit(v) if (0..=u16::MAX as i32).contains(&v) => {
@@ -360,10 +386,28 @@ impl<'s> Parser<'s> {
         } else {
             0
         };
-        let op_name = self.expect_ident("期待 xform 操作名")?;
-        self.expect(TokenKind::LParen, "期待 '('")?;
-        let args = self.parse_args()?;
-        self.expect(TokenKind::RParen, "期待 ')'")?;
+        let op_name = match self.peek_kind() {
+            TokenKind::Wait => {
+                self.advance();
+                "wait".into()
+            }
+            TokenKind::Loop => {
+                self.advance();
+                "loop".into()
+            }
+            _ => self.expect_ident("期待 xform 操作名")?,
+        };
+        if has_wait_prefix && matches!(op_name.as_str(), "wait" | "goto" | "loop") {
+            self.push_error(span, "xform wait/goto/loop 不能与 @N 混用".into());
+        }
+        let args = if op_name == "goto" {
+            vec![Expr::Var(self.expect_ident("goto 后期待标签名")?, span)]
+        } else {
+            self.expect(TokenKind::LParen, "期待 '('")?;
+            let args = self.parse_args()?;
+            self.expect(TokenKind::RParen, "期待 ')'")?;
+            args
+        };
         self.expect(TokenKind::Semi, "期待 ';'")?;
         Ok(XfSlotLit {
             wait,

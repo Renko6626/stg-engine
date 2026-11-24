@@ -6,8 +6,7 @@
 //! slots 趟按 `physical` 计区宽、codegen staging 自动补零 scratch 槽——不补则运行期
 //! STEP 的 scratch 写入会**无声覆写下一条 authored 槽**（M1.9 T3 复审 Important，此表即修法）。
 //!
-//! `loop`/`END` 不开放：前者被词法占用且 LOOP 型控制流归任务弹（档三），后者由
-//! 序列尾零填充天然表达。
+//! `goto`/`loop` 的标签由 parser 消解为物理槽；END 由序列尾零填充表达。
 //!
 //! ## `Reserved`（C15 复审修复）
 //!
@@ -64,6 +63,10 @@ pub(crate) fn lookup(name: &str) -> Option<XformOp> {
         "set_accel" => Some(Op(xform::OP_SET_ACCEL, 1, 1)),
         "set_gravity" => Some(Op(xform::OP_SET_GRAVITY, 2, 1)),
         "stop_fx" => Some(Op(xform::OP_STOP_FX, 0, 1)),
+        "offscreen_keep" => Some(Op(xform::OP_OFFSCREEN_KEEP, 1, 1)),
+        "wait" => Some(Op(xform::OP_WAIT, 1, 1)),
+        "goto" => Some(Op(xform::OP_GOTO, 1, 1)),
+        "loop" => Some(Op(xform::OP_LOOP, 2, 1)),
         "wait_signal" => Some(Op(xform::OP_WAIT_SIGNAL, 1, 1)),
         "bounce_arm" => Some(Op(xform::OP_BOUNCE_ARM, 2, 1)),
         "spawn_pattern" => Some(XformOp::Reserved),

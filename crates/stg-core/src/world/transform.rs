@@ -8,12 +8,13 @@ use crate::xform::*;
 pub(crate) enum FireResult {
     Continue,
     Terminate,
-    /// LOOP 已跳（xform_next 已改写到 target）：护栏——本帧到此为止，不设 wait。
+    /// 游标已跳到target，同帧继续，不设后置等待。
     Jumped,
 }
 
 /// STEP scratch 活跃位（扩展槽 args[1] bit31；低 16 位 = elapsed）。
 pub(crate) const STEP_ACTIVE: i32 = 1 << 31;
+const SEQUENCE_BUDGET: u32 = 4096;
 
 impl WorldBody {
     pub(crate) fn run_transforms(
@@ -54,7 +55,7 @@ impl WorldBody {
         }
     }
 
-    /// 游标推进：从 xform_next 起连发直到 wait 门/终止/LOOP 护栏。
+    /// 游标推进：从 xform_next 起连发直到wait门/终止/本弹序列预算耗尽。
     fn advance_cursor(
         &mut self,
         i: usize,
@@ -71,12 +72,20 @@ impl WorldBody {
             self.bullets.xform_next[i] = SLOTS_PER_SEG as u8;
             return;
         }
+        let mut remaining = SEQUENCE_BUDGET;
         loop {
             let next = self.bullets.xform_next[i] as usize;
             if next >= SLOTS_PER_SEG {
                 return; // 已终止（哨兵 16）
             }
-            let slot = match self.resolve_xform_slot(i, programs, tables) {
+            if remaining == 0 {
+                self.xform_bad_args();
+                self.xforms.program_states[seg as usize].sampled_slot_plus_one = 0;
+                self.bullets.xform_next[i] = SLOTS_PER_SEG as u8;
+                return;
+            }
+            remaining -= 1;
+            let mut slot = match self.resolve_xform_slot(i, programs, tables) {
                 Ok(slot) => slot,
                 Err(_) => {
                     self.xform_bad_args();
@@ -89,6 +98,22 @@ impl WorldBody {
                 self.xforms.program_states[seg as usize].sampled_slot_plus_one = 0;
                 self.bullets.xform_next[i] = SLOTS_PER_SEG as u8;
                 return;
+            }
+            if matches!(slot.op, OP_LOOP | OP_GOTO)
+                && !self.xform_jump_target_valid(i, slot.args[0], programs)
+            {
+                self.xform_bad_args();
+                self.xforms.program_states[seg as usize].sampled_slot_plus_one = 0;
+                self.bullets.xform_next[i] = SLOTS_PER_SEG as u8;
+                return;
+            }
+            if slot.op == OP_WAIT {
+                if !(0..=u16::MAX as i32).contains(&slot.args[0]) {
+                    self.xform_bad_args();
+                    self.bullets.xform_next[i] = SLOTS_PER_SEG as u8;
+                    return;
+                }
+                slot.wait = slot.args[0] as u16;
             }
             if slot.op == OP_WAIT_SIGNAL {
                 let ch = slot.args[0];
@@ -110,8 +135,8 @@ impl WorldBody {
                     }
                     FireResult::Jumped => {
                         self.xforms.program_states[seg as usize].sampled_slot_plus_one = 0;
-                        return;
-                    } // LOOP 护栏：本帧到此为止
+                        continue;
+                    }
                     FireResult::Continue => {}
                 }
             }
@@ -167,6 +192,13 @@ impl WorldBody {
                 }
             }
             OP_SET_LIFE => self.bullets.life[i] = slot.args[0] as u16,
+            OP_OFFSCREEN_KEEP => {
+                if (0..=u16::MAX as i32).contains(&slot.args[0]) {
+                    self.bullets.offscreen_keep_left[i] = slot.args[0] as u16;
+                } else {
+                    self.xform_bad_args();
+                }
+            }
             OP_SET_ANG_VEL => self.set_ang_vel_at(i, slot.args[0] as i16),
             OP_SET_ACCEL => self.set_accel_at(i, Fx::from_raw(slot.args[0])),
             OP_SET_GRAVITY => {
@@ -178,6 +210,12 @@ impl WorldBody {
                 if frames == 0 {
                     // 合法退化：瞬时 SET
                     self.write_step_value(i, slot.op, slot.args[0]);
+                    // A dynamic STEP may reenter with duration zero while its old scratch is active.
+                    let idx = self.bullets.xform_next[i] as usize;
+                    if idx + 1 < SLOTS_PER_SEG {
+                        let seg = self.bullets.transform_head[i];
+                        self.xforms.seg_slots_mut(seg)[idx + 1].args[1] = 0;
+                    }
                 } else {
                     // scratch 无条件重初始化（LOOP 重访 = 自动重新武装）
                     let idx = self.bullets.xform_next[i] as usize;
@@ -194,6 +232,11 @@ impl WorldBody {
                     self.bullets.flags[i] |= crate::bullets::BULLET_STEP_LIVE;
                 }
             }
+            OP_WAIT => {}
+            OP_GOTO => {
+                self.bullets.xform_next[i] = slot.args[0] as u8;
+                return FireResult::Jumped;
+            }
             OP_LOOP => return self.fire_loop(i, slot),
             OP_BOUNCE_ARM => {
                 let n = slot.args[1];
@@ -201,6 +244,12 @@ impl WorldBody {
                     self.diag.contract_viol = self.diag.contract_viol.wrapping_add(1);
                 }
                 let n = n.clamp(0, 3) as u8;
+                let seg = self.bullets.transform_head[i] as usize;
+                let fired = self.bullets.xform_next[i] + 1;
+                let previous = self.xforms.program_states[seg].reserved;
+                if previous == 0 || fired < previous {
+                    self.xforms.program_states[seg].reserved = fired;
+                }
                 self.bullets.flags[i] = (self.bullets.flags[i]
                     & !crate::bullets::BULLET_BOUNCE_MASK)
                     | (n << crate::bullets::BULLET_BOUNCE_SHIFT);
@@ -214,17 +263,51 @@ impl WorldBody {
         FireResult::Continue
     }
 
+    fn xform_jump_target_valid(
+        &self,
+        i: usize,
+        target: i32,
+        programs: &program::XformPrograms,
+    ) -> bool {
+        let seg = self.bullets.transform_head[i];
+        let state = self.xforms.program_states[seg as usize];
+        if state.program_plus_one != 0 {
+            return programs
+                .get_plus_one(state.program_plus_one)
+                .is_some_and(|p| p.is_boundary(target));
+        }
+        if target == SLOTS_PER_SEG as i32 {
+            return true;
+        }
+        if !(0..SLOTS_PER_SEG as i32).contains(&target) {
+            return false;
+        }
+        let mut k = 0;
+        let slots = self.xforms.seg_slots(seg);
+        while k < SLOTS_PER_SEG {
+            if k == target as usize {
+                return true;
+            }
+            k += 1 + ARITY[slots[k].op as usize] as usize;
+        }
+        false
+    }
+
     /// LOOP（spec 三细则）：count 0=无限跳；1=耗尽不跳（永停 1，走正常步进）；N=写回 N-1 跳。
-    /// 跳转不设 wait、本帧到此为止（护栏）；target 越界（<0 或 ≥16）→ P4-b 终止。
+    /// 跳转不设wait、同帧继续；target须为已校验操作边界或自然结束哨兵。
     fn fire_loop(&mut self, i: usize, slot: XformSlot) -> FireResult {
         let target = slot.args[0];
-        if !(0..SLOTS_PER_SEG as i32).contains(&target) {
+        if !(0..=SLOTS_PER_SEG as i32).contains(&target) {
             self.diag.contract_viol = self.diag.contract_viol.wrapping_add(1);
             return FireResult::Terminate;
         }
         let next = self.bullets.xform_next[i] as usize;
         let seg = self.bullets.transform_head[i];
         let count = self.xforms.seg_slots(seg)[next].args[1];
+        if count < 0 {
+            self.xform_bad_args();
+            return FireResult::Terminate;
+        }
         match count {
             0 => { /* 无限 */ }
             1 => return FireResult::Continue, // 耗尽：不跳，落空走正常步进（wait 生效）
@@ -244,17 +327,10 @@ impl WorldBody {
             self.bullets.flags[i] &= !crate::bullets::BULLET_STEP_LIVE;
             return;
         }
-        let fired_end = (self.bullets.xform_next[i] as usize).min(SLOTS_PER_SEG);
         let mut live = false;
         let mut s = 0usize;
-        while s < fired_end {
+        while s < SLOTS_PER_SEG {
             let main = self.xforms.seg_slots(seg)[s];
-            // 序列终止后 xform_next 置满（16），END 之后是零填充的尾巴（op 0 = END、arity 0）：
-            // 不 break 就每帧逐槽扫完 16 格。END 之后的槽从未被触发，不可能有活跃 STEP，故行为不变
-            // （2026-09-24 实测：变换密集卡单 env 步耗约减半）。
-            if main.op == OP_END {
-                break;
-            }
             if is_step(main.op) && s + 1 < SLOTS_PER_SEG {
                 let ext = self.xforms.seg_slots(seg)[s + 1];
                 if ext.args[1] & STEP_ACTIVE != 0 {
@@ -353,21 +429,19 @@ impl WorldBody {
         }
     }
 
-    /// 武装墙掩码：扫弹自有段已发射区间的首个 BOUNCE_ARM（升序，I4），读 args[0] 低 4 位。
+    /// 武装墙掩码：读取实际已执行的最低槽BOUNCE_ARM，不受游标跳转影响。
     /// 只对 flags 位 3-4 非零的弹调用（调用方保证）；武装弹必然有段。
     pub(crate) fn bounce_walls_of(&self, i: usize) -> u8 {
         let seg = self.bullets.transform_head[i];
         if seg as usize >= SEG_CAP {
             return 0; // 伪造段号护栏同款：无段即无墙
         }
-        let fired_end = (self.bullets.xform_next[i] as usize).min(SLOTS_PER_SEG);
-        let mut s = 0usize;
-        while s < fired_end {
-            let slot = self.xforms.seg_slots(seg)[s];
+        let fired = self.xforms.program_states[seg as usize].reserved;
+        if fired != 0 && fired as usize <= SLOTS_PER_SEG {
+            let slot = self.xforms.seg_slots(seg)[fired as usize - 1];
             if slot.op == OP_BOUNCE_ARM {
                 return (slot.args[0] & 0xF) as u8;
             }
-            s += 1 + ARITY[slot.op as usize] as usize;
         }
         0
     }
@@ -411,11 +485,117 @@ mod tests {
                 transform_head: 0,
                 xform_wait: 0,
                 xform_next: 0,
+                offscreen_keep_left: 0,
                 born_frame: 0,
             },
             seq,
         );
         w.body.bullets.get(h).unwrap()
+    }
+
+    #[test]
+    fn offscreen_keep_expires_after_n_updates_and_allows_return() {
+        for frames in [0, 1, 200] {
+            let mut w = crate::step::World::new(1);
+            let i = xf_bullet(&mut w, &[slot(0, OP_OFFSCREEN_KEEP, frames, 0)]);
+            w.body.bullets.x[i] = Fx::from_int(1000);
+            for f in 0..frames.max(1) as u32 {
+                crate::world::test_support::step_t(&mut w, &InputFrame::empty(f));
+                assert_eq!(w.body.bullets.is_alive(i), f + 1 < frames as u32);
+            }
+        }
+        let mut w = crate::step::World::new(1);
+        let i = xf_bullet(
+            &mut w,
+            &[
+                slot(2, OP_OFFSCREEN_KEEP, 3, 0),
+                slot(0, OP_SET_SPRITE, 1, 0),
+            ],
+        );
+        w.body.bullets.x[i] = Fx::from_int(1000);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        w.body.bullets.x[i] = Fx::ZERO;
+        for f in 1..4 {
+            crate::world::test_support::step_t(&mut w, &InputFrame::empty(f));
+        }
+        assert!(w.body.bullets.is_alive(i));
+        assert_eq!(w.body.bullets.offscreen_keep_left[i], 0);
+        assert_eq!(w.body.bullets.sprite[i], 1);
+    }
+
+    #[test]
+    fn offscreen_keep_resets_cancels_and_does_not_mask_other_deaths() {
+        for (life, cleared) in [(1, false), (0xFFFF, true)] {
+            let mut w = crate::step::World::new(1);
+            let i = xf_bullet(&mut w, &[slot(0, OP_OFFSCREEN_KEEP, 200, 0)]);
+            w.body.bullets.x[i] = Fx::from_int(1000);
+            w.body.bullets.life[i] = life;
+            if cleared {
+                w.body.bullets.flags[i] |= crate::bullets::BULLET_CLEARED;
+            }
+            crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+            assert!(!w.body.bullets.is_alive(i));
+            assert!(w.vanished().is_empty());
+        }
+        let mut w = crate::step::World::new(1);
+        let i = xf_bullet(
+            &mut w,
+            &[
+                slot(0, OP_OFFSCREEN_KEEP, 200, 0),
+                slot(1, OP_OFFSCREEN_KEEP, 3, 0),
+                slot(0, OP_OFFSCREEN_KEEP, 0, 0),
+            ],
+        );
+        w.body.bullets.x[i] = Fx::from_int(1000);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        assert_eq!(w.body.bullets.offscreen_keep_left[i], 2);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(1));
+        assert!(!w.body.bullets.is_alive(i));
+
+        let mut w = crate::step::World::new(1);
+        let i = xf_bullet(&mut w, &[slot(0, OP_OFFSCREEN_KEEP, 200, 0)]);
+        w.body.bullets.x[i] = Fx::from_int(1000);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        w.body.freeze_left = [10, 0];
+        w.body.bullets.flags[i] |= crate::bullets::BULLET_CLEARED;
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(1));
+        assert!(!w.body.bullets.is_alive(i));
+        assert!(w.vanished().is_empty());
+    }
+
+    #[test]
+    fn offscreen_keep_bad_frames_are_rejected_or_runtime_noop() {
+        for frames in [-1, 65536] {
+            let mut w = crate::step::World::new(1);
+            let seq = [
+                slot(0, OP_OFFSCREEN_KEEP, 3, 0),
+                slot(0, OP_SET_SPRITE, 1, 0),
+            ];
+            let i = xf_bullet(&mut w, &seq);
+            let seg = w.body.bullets.transform_head[i];
+            w.body.xforms.seg_slots_mut(seg)[0].args[0] = frames;
+            w.body.bullets.offscreen_keep_left[i] = 8;
+            crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+            assert_eq!(w.body.bullets.offscreen_keep_left[i], 7);
+            assert_eq!(w.body.bullets.sprite[i], 1);
+            assert_eq!(w.body.diag.contract_viol, 1);
+        }
+    }
+
+    #[test]
+    fn offscreen_keep_pauses_for_delay_and_scene_freeze() {
+        let mut w = crate::step::World::new(1);
+        let i = xf_bullet(&mut w, &[slot(0, OP_OFFSCREEN_KEEP, 200, 0)]);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        w.body.bullets.delay[i] = 1;
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(1));
+        assert_eq!(w.body.bullets.offscreen_keep_left[i], 199);
+        w.body.freeze_left = [10, 0];
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(2));
+        assert_eq!(w.body.bullets.offscreen_keep_left[i], 199);
+        w.body.freeze_left = [0, 0];
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(3));
+        assert_eq!(w.body.bullets.offscreen_keep_left[i], 198);
     }
 
     /// wait 语义判别式（散文修正版）：wait=W ⇒ 下一 op 恰在 W 帧后发射。
@@ -563,70 +743,44 @@ mod tests {
         let i = xf_bullet(
             &mut w,
             &[
-                slot(1, OP_TURN, 16384, 0),   // 槽0：+90°，wait 1
-                slot(1, OP_LOOP, 0, 2),       // 槽1：跳回槽0，count=2
+                slot(0, OP_TURN, 16384, 0),   // 槽0：+90°，同帧执行
+                slot(0, OP_LOOP, 0, 2),       // 槽1：跳回槽0，count=2
                 slot(0, OP_SET_SPRITE, 5, 0), // 槽2：耗尽落空后发射
             ],
         );
-        for f in 0..10u32 {
-            crate::world::test_support::step_t(&mut w, &InputFrame::empty(f));
-        }
-        assert_eq!(w.body.bullets.angle[i], Angle::HALF, "TURN 恰两次 = 半圈");
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        assert_eq!(w.body.bullets.angle[i], Angle::HALF, "同帧TURN恰两次");
         assert_eq!(w.body.bullets.sprite[i], 5, "耗尽后落空到槽2");
         let seg = w.body.bullets.transform_head[i];
         assert_eq!(w.body.xforms.seg_slots(seg)[1].args[1], 1, "耗尽态永停 1");
     }
 
-    /// B10：**LOOP 回跳会收缩 fired-region `[0, xform_next)`**——那一帧扫不到跳过点之后的
-    /// `BOUNCE_ARM`，`bounce_walls_of` 读 0、反弹暂时失效，直到游标重新走过那条 op 重武装。
-    ///
-    /// 这是 spec 的字面执行（两处扫描都以 `xform_next` 为右界，LOOP 把它改小了）、确定且
-    /// 跨平台一致，**但此前既无测试也无文档句**——它是那种"看起来像 bug 的正确行为"，
-    /// 下一个读到 `bounce_walls_of` 的人很可能会"顺手修好"，而 walls 影响弹的轨迹、
-    /// 直接进校验和。
-    ///
-    /// **判别力**：三个时间点的期望值不同（0xF → 0 → 0xF）。若有人把扫描右界从
-    /// `xform_next` 改成 `SLOTS_PER_SEG`（"扫全段更省事"），中间那点变 0xF 即红；
-    /// 若把 LOOP 的回跳做成不改 `xform_next`，同样红。只断言首尾两点则两种改法都逃掉。
+    /// 回跳只改变游标；已激活STEP和实际执行的ARM继续，跳过的低槽ARM不得生效。
     #[test]
-    fn loop_jump_shrinks_fired_region_so_bounce_walls_read_zero_for_one_frame() {
+    fn jump_preserves_active_steps_and_armed_walls() {
         let mut w = crate::step::World::new(1);
         let i = xf_bullet(
             &mut w,
             &[
-                slot(0, OP_SET_SPEED, Fx::from_int(1).raw(), 0), // 槽0
-                slot(1, OP_BOUNCE_ARM, 0xF, 3),                  // 槽1：四面墙、剩 3 次，wait 1
-                slot(0, OP_LOOP, 0, 0),                          // 槽2：无限跳回槽0
+                slot(0, OP_GOTO, 4, 0),
+                slot(0, OP_BOUNCE_ARM, 1, 3), // 被跳过的低槽不能遮盖真正执行的ARM
+                slot(0, OP_WAIT, 2, 0),
+                slot(0, OP_GOTO, 2, 0),
+                slot(0, OP_STEP_SPEED, Fx::from_int(4).raw(), 4),
+                slot(0, OP_END, 0, 0),
+                slot(0, OP_BOUNCE_ARM, 2, 3),
+                slot(0, OP_GOTO, 2, 0),
             ],
         );
-        // 第 1 帧：槽0、槽1 连发（槽1 的 wait=1 停下）⇒ fired-region = [0,2)，扫得到 ARM
         crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
-        assert_eq!(w.body.bullets.xform_next[i], 2);
-        assert_eq!(
-            w.body.bounce_walls_of(i),
-            0xF,
-            "ARM 已在 fired-region 内，四面墙可读"
-        );
-
-        // 第 2 帧：wait 归零放行 → 发槽2 的 LOOP → xform_next 回 0 ⇒ region 收缩成 [0,0)
-        crate::world::test_support::step_t(&mut w, &InputFrame::empty(1));
-        assert_eq!(w.body.bullets.xform_next[i], 0, "LOOP 已跳回槽0");
-        assert_eq!(
-            w.body.bounce_walls_of(i),
-            0,
-            "回跳把 fired-region 收成空 ⇒ 扫不到 ARM ⇒ walls 读 0（反弹当帧失效）。\
-             这是 spec 字面执行、不是 bug——别把扫描右界改成扫全段"
-        );
-        // flags 里的剩余次数**没被清**：失效的只是"读得到哪面墙"，不是武装状态本身
-        assert_ne!(
-            w.body.bullets.flags[i] & crate::bullets::BULLET_BOUNCE_MASK,
-            0,
-            "回跳不清 flags 的反弹计数——两者是分开的两件事"
-        );
-
-        // 第 3 帧：游标从槽0 重走，重新发到槽1 ⇒ 重武装，walls 恢复
-        crate::world::test_support::step_t(&mut w, &InputFrame::empty(2));
-        assert_eq!(w.body.bounce_walls_of(i), 0xF, "重武装后 walls 恢复");
+        assert_eq!(w.body.bullets.xform_next[i], 3);
+        assert_eq!(w.body.bounce_walls_of(i), 2);
+        for f in 1..=4u32 {
+            crate::world::test_support::step_t(&mut w, &InputFrame::empty(f));
+            assert_eq!(w.body.bullets.speed[i], Fx::from_int(f as i32));
+            assert_eq!(w.body.bounce_walls_of(i), 2);
+        }
+        assert_eq!(w.body.diag.contract_viol, 0);
     }
 
     /// LOOP count=0 无限：跑 60 帧角度持续推进、序列不终止。
@@ -641,37 +795,52 @@ mod tests {
         assert_ne!(w.body.bullets.angle[i], Angle::ZERO, "持续转向");
     }
 
-    /// LOOP 护栏：wait=0 的循环体每帧至多推进一轮（帧内不自旋）。
+    /// 无等待死循环在本弹4096op预算后终止一次，保留子弹。
     #[test]
-    fn loop_guard_bounds_one_round_per_frame() {
+    fn zero_wait_loop_budget_terminates_sequence_once() {
         let mut w = crate::step::World::new(1);
-        let i = xf_bullet(
-            &mut w,
-            &[
-                slot(0, OP_TURN, 1024, 0), // wait=0
-                slot(0, OP_LOOP, 0, 0),    // 无限
-            ],
-        );
+        let i = xf_bullet(&mut w, &[slot(0, OP_TURN, 1024, 0), slot(0, OP_LOOP, 0, 0)]);
         crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
-        assert_eq!(
-            w.body.bullets.angle[i],
-            Angle(1024),
-            "第一帧恰转一步——护栏生效"
-        );
+        assert_eq!(w.body.diag.contract_viol, 1);
+        assert_eq!(w.body.bullets.xform_next[i], 16);
+        assert!(w.body.bullets.is_alive(i));
         crate::world::test_support::step_t(&mut w, &InputFrame::empty(1));
-        assert_eq!(w.body.bullets.angle[i], Angle(2048), "次帧恢复再转一步");
+        assert_eq!(w.body.diag.contract_viol, 1);
+        assert!(w.body.bullets.is_alive(i));
+    }
+
+    #[test]
+    fn wait_zero_and_goto_continue_same_frame_with_per_bullet_loop_counts() {
+        let mut w = crate::step::World::new(1);
+        let mut seq = [
+            slot(0, OP_WAIT, 0, 0),
+            slot(0, OP_GOTO, 3, 0),
+            slot(0, OP_SET_SPEED, Fx::from_int(99).raw(), 0),
+            slot(0, OP_ADD_SPEED, Fx::from_int(1).raw(), 0),
+            slot(0, OP_LOOP, 3, 3),
+            slot(0, OP_GOTO, 16, 0),
+        ];
+        let a = xf_bullet(&mut w, &seq);
+        seq[4].args[1] = 2;
+        let b = xf_bullet(&mut w, &seq);
+        crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
+        assert_eq!(w.body.bullets.speed[a], Fx::from_int(3));
+        assert_eq!(w.body.bullets.speed[b], Fx::from_int(2));
+        assert_eq!(w.body.bullets.xform_next[a], 16);
+        assert_eq!(w.body.bullets.xform_next[b], 16);
+        assert_eq!(w.body.diag.contract_viol, 0);
     }
 
     /// LOOP target 越界：P4-b——contract_viol + 序列终止。
     /// create 期已挡 target 越界（A1-3 还债，见 `create_bullet_with_xform` 的边界位图校验）——
     /// 这里改走"运行期段被涂改"绕过前门（create 期 target=0 合法：自环，同款自环已由
-    /// `loop_guard_bounds_one_round_per_frame` 钉住护栏行为），钉住 fire 侧兜底仍在。
+    /// `zero_wait_loop_budget_terminates_sequence_once` 钉住预算行为），钉住 fire 侧兜底仍在。
     #[test]
     fn loop_bad_target_terminates() {
         let mut w = crate::step::World::new(1);
         let i = xf_bullet(&mut w, &[slot(0, OP_LOOP, 0, 0)]); // create 期合法：target=0 自环
         let seg = w.body.bullets.transform_head[i];
-        w.body.xforms.seg_slots_mut(seg)[0].args[0] = 16; // 涂改成越界 target
+        w.body.xforms.seg_slots_mut(seg)[0].args[0] = 17; // 16为自然结束，17才越界
         let cv0 = w.body.diag.contract_viol;
         crate::world::test_support::step_t(&mut w, &InputFrame::empty(0));
         assert_eq!(w.body.diag.contract_viol, cv0 + 1);
