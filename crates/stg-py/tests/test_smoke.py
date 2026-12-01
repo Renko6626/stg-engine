@@ -13,7 +13,7 @@ def make(n=4, threads=2, cap=256, seed=0, **kw):
 
 @pytest.mark.parametrize("summary", [False, True])
 def test_bullet_warning_once_per_episode_and_batch(caplog, summary):
-    src = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text()
+    src = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text(encoding="utf-8")
     image = stg_rl.compile_sources([("dense.ecl", src.replace("__DENSITY__", "3"))])
     env = stg_rl.VecEnv(2, 2, {"dense": image}, [stg_rl.Start("dense")],
                         bullets_cap=1, max_frames=8, warmup_max=0, warn_bullet_overflow=True)
@@ -477,7 +477,7 @@ def test_step_masked_freezes_ready_observation_after_terminal():
 
 @pytest.mark.parametrize("fused_norm", [False, True])
 def test_summary_masked_matches_full_ticks_and_rematerializes_entities(fused_norm):
-    dense = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text()
+    dense = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text(encoding="utf-8")
     image = stg_rl.compile_sources([("dense.ecl", dense.replace("__DENSITY__", "3"))])
     args = (4, 2, {"dense": image}, [stg_rl.Start("dense")])
     opts = dict(bullets_cap=8, max_frames=12, warmup_max=0, seed=42)
