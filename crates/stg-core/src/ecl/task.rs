@@ -114,6 +114,8 @@ pub struct TaskPool {
     /// 每任务每类4个值槽（208 B/任务）；spawn重置，checksum/save/copy覆盖。
     pub(crate) interps: [InterpSlots; TASK_CAP],
     pub(crate) alive: [u64; TASK_CAP / 64],
+    #[checksum(skip = "重置优化脏水位；不影响演化、校验和与存档")]
+    pub(crate) dirty_hi: u16,
 }
 
 impl TaskPool {
@@ -139,6 +141,7 @@ impl TaskPool {
             shooters: [[ShooterSlot::default(); SHOOTERS_PER_TASK]; TASK_CAP],
             interps: [InterpSlots::default(); TASK_CAP],
             alive: [0; TASK_CAP / 64],
+            dirty_hi: TASK_CAP as u16,
         }
     }
 
@@ -163,6 +166,10 @@ impl TaskPool {
                     return None; // 末字幽灵位防御（TASK_CAP 恰 64 倍数时不可达，同 xform.rs 先例）
                 }
                 self.alive[w] |= 1 << bit;
+                let hi = (idx + 1) as u16;
+                if hi > self.dirty_hi {
+                    self.dirty_hi = hi;
+                }
                 self.slots[idx] = Task {
                     script,
                     pc,
@@ -251,6 +258,20 @@ impl TaskPool {
         dst.shooters.copy_from_slice(&self.shooters);
         dst.interps.copy_from_slice(&self.interps);
         dst.alive.copy_from_slice(&self.alive);
+        dst.dirty_hi = TASK_CAP as u16;
+    }
+
+    /// 前缀拷贝：仅拷贝 `[0..max(self.dirty_hi, dst.dirty_hi))` 槽并恢复目标脏水位。
+    pub(crate) fn copy_prefix_into(&self, dst: &mut TaskPool) {
+        let n = (self.dirty_hi.max(dst.dirty_hi) as usize).min(TASK_CAP);
+        if n > 0 {
+            dst.slots[..n].copy_from_slice(&self.slots[..n]);
+            dst.shooters[..n].copy_from_slice(&self.shooters[..n]);
+            dst.interps[..n].copy_from_slice(&self.interps[..n]);
+            let nw = n.div_ceil(64);
+            dst.alive[..nw].copy_from_slice(&self.alive[..nw]);
+        }
+        dst.dirty_hi = self.dirty_hi;
     }
 }
 

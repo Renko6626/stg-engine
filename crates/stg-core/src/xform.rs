@@ -9,6 +9,8 @@ use crate::save::{LoadError, SaveBytes, SaveReader};
 pub mod expr;
 pub mod program;
 
+// 2026-11-07：保留2048段。训练侧已明确排除依赖主动击破减压的th18_s6_w08，
+// 不为无敌外壳下的该卡持续堆压扩池；这不改变其他攻击的容量评估。
 pub(crate) const SEG_CAP: usize = 2048;
 pub(crate) const SLOTS_PER_SEG: usize = 16;
 /// 哑弹哨兵（与 `bullets.transform_head` 既用值一致）。
@@ -188,6 +190,19 @@ impl XformSegPool {
         dst.occupied.copy_from_slice(&self.occupied);
         dst.slots.copy_from_slice(&self.slots);
     }
+
+    /// 前缀拷贝：仅拷贝 `[0..count)` 段及覆盖它的 `occupied` 位字。
+    pub(crate) fn copy_prefix_into(&self, dst: &mut XformSegPool, count: usize) {
+        let n = count.min(SEG_CAP);
+        if n == 0 {
+            return;
+        }
+        dst.program_states[..n].copy_from_slice(&self.program_states[..n]);
+        let nw = n.div_ceil(64);
+        dst.occupied[..nw].copy_from_slice(&self.occupied[..nw]);
+        let nslots = n * SLOTS_PER_SEG;
+        dst.slots[..nslots].copy_from_slice(&self.slots[..nslots]);
+    }
 }
 
 /// P6：全量入校验和——占用位图 + **全部**槽（哈希全槽不看占用），小端、声明序。
@@ -335,7 +350,7 @@ mod tests {
         for k in 0..SEG_CAP {
             assert!(w.body.xforms.alloc().is_some(), "第 {k} 段应成功");
         }
-        assert!(w.body.xforms.alloc().is_none()); // 2048 段耗尽
+        assert!(w.body.xforms.alloc().is_none()); // SEG_CAP 段耗尽
     }
 
     #[test]

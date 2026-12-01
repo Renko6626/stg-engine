@@ -5,7 +5,8 @@ use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use crate::ecl::image::{EclImage, SubId, SubKind};
 use crate::rng::Pcg32;
 use crate::world::{
-    PH_DIRECTOR, PH_ECL_HOOK, POOL_TASK, RNG_SEQ, STATUS_BAD_ARGS, STATUS_POOL_FULL, WorldBody,
+    PH_DIRECTOR, PH_ECL_HOOK, POOL_BULLET, POOL_ENEMY, POOL_FIELD, POOL_ITEM, POOL_LASER,
+    POOL_SHOT, POOL_TASK, POOL_XFORM, RNG_SEQ, STATUS_BAD_ARGS, STATUS_POOL_FULL, WorldBody,
 };
 
 /// 权威可变状态。
@@ -235,11 +236,67 @@ impl World {
         d.frame_events_len = 0;
         d.reqs_len = 0;
         d.vanished_len = 0;
+        d.pool_hi = WorldBody::FULL_POOL_HI;
         #[cfg(debug_assertions)]
         {
             d.phase_guard = s.phase_guard;
         }
         self.tasks.copy_into(&mut dst.tasks);
+        dst.ecl_main_started = self.ecl_main_started;
+        dst.tables_hash = self.tables_hash;
+        dst.seed = self.seed;
+    }
+
+    /// 稀疏模板重置：与 [`Self::copy_into`] 逐位等价，但每个实体/任务/变换段池只拷贝
+    /// `[0..max(self.hi, dst.hi))` 脏前缀，跳过未触碰的全零尾段（典型 RL 重置内存流量从
+    /// ~1.23 MiB 降到 ~14 KiB）。
+    ///
+    /// 契约：`self` 与 `dst` 均经 `World::new*` 构造且仅经引擎公开 API / `step` 演化
+    /// （外部绕过写 API 直接篡改高索引裸槽不在此列；`copy_into` / `load_bytes` 已保守置满水位）。
+    pub fn reset_from_template(&self, dst: &mut World) {
+        let s = &self.body;
+        let d = &mut dst.body;
+        d.collision_rules = s.collision_rules;
+        d.frame = s.frame;
+        d.rng = s.rng;
+        d.globals = s.globals;
+        let nb = s.pool_hi[POOL_BULLET].max(d.pool_hi[POOL_BULLET]) as usize;
+        s.bullets.copy_prefix_into(&mut d.bullets, nb);
+        d.players = s.players;
+        d.boss_ui = s.boss_ui;
+        d.spells = s.spells;
+        d.spell_last_result = s.spell_last_result;
+        d.spell_seq = s.spell_seq;
+        d.bgm_id = s.bgm_id;
+        d.bg_id = s.bg_id;
+        d.bg_phase = s.bg_phase;
+        d.bg_phase_frame = s.bg_phase_frame;
+        d.freeze_left = s.freeze_left;
+        let ns = s.pool_hi[POOL_SHOT].max(d.pool_hi[POOL_SHOT]) as usize;
+        s.shots.copy_prefix_into(&mut d.shots, ns);
+        let ne = s.pool_hi[POOL_ENEMY].max(d.pool_hi[POOL_ENEMY]) as usize;
+        s.enemies.copy_prefix_into(&mut d.enemies, ne);
+        let nf = s.pool_hi[POOL_FIELD].max(d.pool_hi[POOL_FIELD]) as usize;
+        s.fields.copy_prefix_into(&mut d.fields, nf);
+        let ni = s.pool_hi[POOL_ITEM].max(d.pool_hi[POOL_ITEM]) as usize;
+        s.items.copy_prefix_into(&mut d.items, ni);
+        let nl = s.pool_hi[POOL_LASER].max(d.pool_hi[POOL_LASER]) as usize;
+        s.lasers.copy_prefix_into(&mut d.lasers, nl);
+        let nx = s.pool_hi[POOL_XFORM].max(d.pool_hi[POOL_XFORM]) as usize;
+        s.xforms.copy_prefix_into(&mut d.xforms, nx);
+        d.pool_hi = s.pool_hi;
+        d.signals = s.signals;
+        d.diag = s.diag;
+        d.last_status = s.last_status;
+        d.hits_len = 0;
+        d.frame_events_len = 0;
+        d.reqs_len = 0;
+        d.vanished_len = 0;
+        #[cfg(debug_assertions)]
+        {
+            d.phase_guard = s.phase_guard;
+        }
+        self.tasks.copy_prefix_into(&mut dst.tasks);
         dst.ecl_main_started = self.ecl_main_started;
         dst.tables_hash = self.tables_hash;
         dst.seed = self.seed;
@@ -334,6 +391,8 @@ impl World {
                 left: pr.remaining(),
             });
         }
+        w.body.pool_hi = WorldBody::FULL_POOL_HI;
+        w.tasks.dirty_hi = crate::ecl::task::TASK_CAP as u16;
         Ok(w)
     }
 
@@ -2446,11 +2505,142 @@ mod tests {
         // TaskPool derive覆盖checksum/save，copy_into已同步；D10预算见stg-world-design.md。
         // ENGINE_VER35：offscreen_keep_left u16 ×8192新增16,384 B；define_pool覆盖copy/checksum/save。
         // 尺寸由world_size_sentinel与pool_size_sentinel检查。
+        // 稀疏模板重置脏水位（checksum/save skip，不改 ENGINE_VER / 池尺寸 / 校验和）：
+        // WorldBody.pool_hi: [u16; 8]（+16 B → 1095208）；TaskPool.dirty_hi: u16（+8 B 含对齐 → World +24 B → 1345128）。
         #[cfg(debug_assertions)]
-        const EXPECTED: (usize, usize) = (1095192, 1345104);
+        const EXPECTED: (usize, usize) = (1095208, 1345128);
         #[cfg(not(debug_assertions))]
-        const EXPECTED: (usize, usize) = (1095192, 1345104);
+        const EXPECTED: (usize, usize) = (1095208, 1345128);
         assert_eq!(sizes, EXPECTED, "先按测试文档注释核对三件套,再更新哨兵数字");
+    }
+
+    #[test]
+    fn reset_from_template_matches_copy_into_bitwise() {
+        use crate::field::{FIELD_CLEAR_BULLETS, FieldInit};
+        use crate::lasers::{ANCHOR_NONE, LaserInit};
+        use crate::math::{Angle, Fx};
+        use crate::shots::ShotInit;
+        use crate::xform::{OP_END, OP_WAIT, XformSlot};
+
+        let img = crate::ecl::image::EclImage::empty();
+        let tmpl_a = World::new(11);
+        let mut tmpl_b = World::new(22);
+        tmpl_b.body.create_bullet(straight(1, 2, 0, 1, 100));
+
+        let mut sparse = World::new(0);
+        let mut full = World::new(0);
+        tmpl_a.reset_from_template(&mut sparse);
+        tmpl_a.copy_into(&mut full);
+        assert_eq!(sparse.checksum(), full.checksum());
+        assert_eq!(sparse.save_bytes(&img), full.save_bytes(&img));
+
+        // Dirty all 8 pools (bullets, xforms, shots, enemies, fields, items, lasers, tasks).
+        let xform = [
+            XformSlot {
+                wait: 5,
+                op: OP_WAIT,
+                _pad: 0,
+                args: [0, 0],
+            },
+            XformSlot {
+                wait: 0,
+                op: OP_END,
+                _pad: 0,
+                args: [0, 0],
+            },
+        ];
+        for k in 0..80i32 {
+            let b = straight(k, 100, 0, 2, 30);
+            if k % 10 == 0 {
+                sparse.body.create_bullet_with_xform(b, &xform);
+            } else {
+                sparse.body.create_bullet(b);
+            }
+        }
+        sparse.body.create_player_shot(ShotInit {
+            x: Fx::ZERO,
+            y: Fx::from_int(200),
+            vx: Fx::ZERO,
+            vy: Fx::from_int(-8),
+            damage: 10,
+            radius: Fx::from_int(6),
+            sprite: 1,
+            owner: 0,
+            flags: 0,
+        });
+        let _ = crate::world::test_support::spawn_enemy(&mut sparse, 0, 80, 500);
+        sparse.body.create_field(FieldInit {
+            x: Fx::ZERO,
+            y: Fx::from_int(100),
+            radius: Fx::from_int(30),
+            dmg_per_frame: 0,
+            life: 10,
+            flags: FIELD_CLEAR_BULLETS,
+            owner: 0,
+        });
+        sparse
+            .body
+            .drop_item(Fx::ZERO, Fx::from_int(100), 0, &crate::tables::TABLES_V0);
+        sparse.body.create_laser(LaserInit {
+            ox: Fx::ZERO,
+            oy: Fx::from_int(100),
+            angle: Angle(16384),
+            omega: 0,
+            start: Fx::ZERO,
+            end: Fx::from_int(200),
+            start_len: Fx::from_int(200),
+            speed: Fx::ZERO,
+            width: Fx::from_int(16),
+            sprite: 0,
+            warn: 10,
+            active: 20,
+            fade: 5,
+            timer: 0,
+            state: 0,
+            anchor_idx: ANCHOR_NONE,
+            anchor_gen: 0,
+            ax: Fx::ZERO,
+            ay: Fx::ZERO,
+            dx: Fx::ZERO,
+            dy: Fx::ZERO,
+            dang: 0,
+            px: Fx::ZERO,
+            py: Fx::ZERO,
+            pang: Angle::ZERO,
+            flags: 0,
+            born_frame: 0,
+        });
+        sparse.tasks.spawn(SubId::default(), 0, (0, 0, 0), 0, 0);
+        for f in 0..15u32 {
+            crate::world::test_support::step_t(&mut sparse, &crate::input::InputFrame::empty(f));
+        }
+
+        // Reset back to template B, then back to template A, checking bitwise save_bytes + checksum.
+        tmpl_b.reset_from_template(&mut sparse);
+        tmpl_b.copy_into(&mut full);
+        assert_eq!(
+            sparse.checksum(),
+            full.checksum(),
+            "reset to tmpl_b checksum"
+        );
+        assert_eq!(
+            sparse.save_bytes(&img),
+            full.save_bytes(&img),
+            "reset to tmpl_b save_bytes"
+        );
+
+        tmpl_a.reset_from_template(&mut sparse);
+        tmpl_a.copy_into(&mut full);
+        assert_eq!(
+            sparse.checksum(),
+            full.checksum(),
+            "reset to tmpl_a checksum"
+        );
+        assert_eq!(
+            sparse.save_bytes(&img),
+            full.save_bytes(&img),
+            "reset to tmpl_a save_bytes"
+        );
     }
 
     /// **池尺寸哨兵**——`docs/pool-memory-layout.md` 那张账目表的活押运（follow-ups **C21**）。

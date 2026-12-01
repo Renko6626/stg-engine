@@ -25,6 +25,8 @@ stg-rl           = { path = "crates/stg-rl" }
 # 但 8192 弹满池 < 0.5ms 的性能指标（design_doc.md §0）依赖 release。
 [profile.release]
 overflow-checks = false   # release 按 I1 走 wrapping + 帧内断言计数（debug 才 panic）
+lto             = "fat"   # 全程序跨 crate 内联（stg-core ↔ stg-rl 边界零调用开销）
+codegen-units   = 1       # 单 CGU 释放跨模块 IPO 与更紧凑的热循环布局
 
 [profile.dev]
 overflow-checks = true    # debug：溢出即 panic，让违约在案发现场爆炸（P4-c）

@@ -239,12 +239,32 @@ pub struct WorldBody {
     /// 上一次写 API 调用的状态码（P4-b）。断层线以上只读走 `view().last_status()`（D6，
     /// 2026-07-25：收 `pub(crate)`）。
     pub(crate) last_status: u16,
+    #[checksum(skip = "重置优化各池脏水位；不影响演化、校验和与存档")]
+    pub(crate) pool_hi: [u16; 8],
     #[cfg(debug_assertions)]
     #[checksum(skip = "debug-only 时序护栏")]
     pub(crate) phase_guard: u8,
 }
 
 impl WorldBody {
+    pub(crate) const FULL_POOL_HI: [u16; 8] = [
+        BulletPool::CAP as u16,
+        ShotPool::CAP as u16,
+        EnemyPool::CAP as u16,
+        FieldPool::CAP as u16,
+        crate::xform::SEG_CAP as u16,
+        crate::items::ItemPool::CAP as u16,
+        0,
+        crate::lasers::LaserPool::CAP as u16,
+    ];
+
+    #[inline]
+    pub(crate) fn mark_pool_hi(&mut self, pool: usize, idx: usize) {
+        let hi = (idx + 1) as u16;
+        if hi > self.pool_hi[pool] {
+            self.pool_hi[pool] = hi;
+        }
+    }
     /// PhaseGuard：debug 断言相位保序，乱序 panic；release 零成本。
     #[inline]
     pub(crate) fn phase_enter(&mut self, p: u8) {
@@ -295,7 +315,10 @@ impl WorldBody {
         }
         init.transform_head = crate::xform::XFORM_NONE; // 哑弹哨兵：调用方伪造段号无效
         match self.bullets.alloc_from_word(start_word, init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_BULLET, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_BULLET] = self.diag.pool_full[POOL_BULLET].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
@@ -402,6 +425,7 @@ impl WorldBody {
             self.last_status = STATUS_POOL_FULL;
             return BulletHandle::NULL;
         };
+        self.mark_pool_hi(POOL_XFORM, seg as usize);
         self.xforms.program_states[seg as usize] = Default::default();
         let dst = self.xforms.seg_slots_mut(seg);
         dst[..xform.len()].copy_from_slice(xform);
@@ -411,7 +435,10 @@ impl WorldBody {
         init.xform_wait = 0;
         init.xform_next = 0;
         match self.bullets.alloc(init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_BULLET, h.index as usize);
+                h
+            }
             None => {
                 self.xforms.free(seg); // 先段后弹的回滚半边
                 self.diag.pool_full[POOL_BULLET] = self.diag.pool_full[POOL_BULLET].wrapping_add(1);
@@ -473,11 +500,8 @@ impl WorldBody {
                 // 逐颗：哑/xform 两路（per-bullet P4-a 语义与单发 API 一致；先段后弹）
                 let fail_pool: usize = if xform.is_empty() {
                     init.transform_head = crate::xform::XFORM_NONE;
-                    if self
-                        .bullets
-                        .alloc_from_word(&mut bullet_word, init)
-                        .is_some()
-                    {
+                    if let Some(h) = self.bullets.alloc_from_word(&mut bullet_word, init) {
+                        self.mark_pool_hi(POOL_BULLET, h.index as usize);
                         usize::MAX
                     } else {
                         POOL_BULLET
@@ -486,6 +510,7 @@ impl WorldBody {
                     match self.xforms.alloc() {
                         None => POOL_XFORM,
                         Some(seg) => {
+                            self.mark_pool_hi(POOL_XFORM, seg as usize);
                             self.xforms.program_states[seg as usize] = Default::default();
                             let dst = self.xforms.seg_slots_mut(seg);
                             dst[..xform.len()].copy_from_slice(xform);
@@ -494,11 +519,8 @@ impl WorldBody {
                             init.transform_head = seg;
                             init.xform_wait = 0;
                             init.xform_next = 0;
-                            if self
-                                .bullets
-                                .alloc_from_word(&mut bullet_word, init)
-                                .is_some()
-                            {
+                            if let Some(h) = self.bullets.alloc_from_word(&mut bullet_word, init) {
+                                self.mark_pool_hi(POOL_BULLET, h.index as usize);
                                 usize::MAX
                             } else {
                                 self.xforms.free(seg); // 先段后弹回滚（无泄漏）
@@ -532,7 +554,10 @@ impl WorldBody {
             self.diag.contract_viol = self.diag.contract_viol.wrapping_add(1);
         }
         match self.shots.alloc(init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_SHOT, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_SHOT] = self.diag.pool_full[POOL_SHOT].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
@@ -552,7 +577,10 @@ impl WorldBody {
         init.script_int = [0; crate::enemy::ENEMY_INT_SLOTS];
         init.script_fx = [Fx::ZERO; crate::enemy::ENEMY_FX_SLOTS];
         match self.enemies.alloc(init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_ENEMY, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_ENEMY] = self.diag.pool_full[POOL_ENEMY].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
@@ -790,7 +818,10 @@ impl WorldBody {
             self.diag.contract_viol = self.diag.contract_viol.wrapping_add(1);
         }
         match self.fields.alloc(init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_FIELD, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_FIELD] = self.diag.pool_full[POOL_FIELD].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
@@ -820,7 +851,10 @@ impl WorldBody {
             magnet_to: crate::items::MAGNET_NONE,
             timer: 0,
         }) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_ITEM, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_ITEM] = self.diag.pool_full[POOL_ITEM].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
@@ -843,19 +877,17 @@ impl WorldBody {
     /// **这是已知设计边界，不是待修的债**（作者侧口径见 `docs/ecl-lang/6-spell-and-stage.md`
     /// 的 `clear_bullets()` 一节与 `docs/ecl-ops.md` 的 540 号）。
     pub(crate) fn spawn_star_at(&mut self, x: Fx, y: Fx, magnet_to: u8) {
-        if self
-            .items
-            .alloc(crate::items::ItemInit {
-                x,
-                y,
-                vx: Fx::ZERO,
-                vy: Fx::ZERO,
-                item_type: crate::items::ITEM_STAR,
-                magnet_to,
-                timer: 0,
-            })
-            .is_none()
-        {
+        if let Some(h) = self.items.alloc(crate::items::ItemInit {
+            x,
+            y,
+            vx: Fx::ZERO,
+            vy: Fx::ZERO,
+            item_type: crate::items::ITEM_STAR,
+            magnet_to,
+            timer: 0,
+        }) {
+            self.mark_pool_hi(POOL_ITEM, h.index as usize);
+        } else {
             self.diag.pool_full[POOL_ITEM] = self.diag.pool_full[POOL_ITEM].wrapping_add(1);
             self.last_status = STATUS_POOL_FULL;
         }

@@ -396,6 +396,19 @@ pub fn define_pool(input: TokenStream) -> TokenStream {
                 dst.alive.copy_from_slice(&self.alive);
             }
 
+            /// 前缀拷贝：仅拷贝 `[0..count)` 槽及覆盖它的 `alive` 位字。
+            /// 调用方保证 `[count..CAP)` 在 `self` 与 `dst` 中已逐位一致（典型为全零未触碰尾段）。
+            pub(crate) fn copy_prefix_into(&self, dst: &mut Self, count: usize) {
+                let n = count.min(Self::CAP);
+                if n == 0 {
+                    return;
+                }
+                #( dst.#fnames[..n].copy_from_slice(&self.#fnames[..n]); )*
+                dst.generation[..n].copy_from_slice(&self.generation[..n]);
+                let nw = n.div_ceil(64);
+                dst.alive[..nw].copy_from_slice(&self.alive[..nw]);
+            }
+
             /// 按索引释放（清 alive 位，无句柄校验）——供相位 cleanup 用。
             pub(crate) fn free_index(&mut self, idx: usize) {
                 self.alive[idx / 64] &= !(1u64 << (idx % 64));

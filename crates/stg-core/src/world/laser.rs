@@ -87,7 +87,10 @@ impl WorldBody {
         init.pang = init.angle;
         init.born_frame = self.frame;
         match self.lasers.alloc(init) {
-            Some(h) => h,
+            Some(h) => {
+                self.mark_pool_hi(POOL_LASER, h.index as usize);
+                h
+            }
             None => {
                 self.diag.pool_full[POOL_LASER] = self.diag.pool_full[POOL_LASER].wrapping_add(1);
                 self.last_status = STATUS_POOL_FULL;
