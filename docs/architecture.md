@@ -139,4 +139,4 @@ InputFrame ──► step ──► [相位 0-10 演化 World] ──► 通道A
 | [`gameplay-design.md`](gameplay-design.md) | **玩法权威**：三件时间工具数字规格 / 第 1 关 / 体验版验证计划 / 引擎改动入口 |
 | [`setting.md`](setting.md) | 设定集：世界观/剧情/Boss/美术/音乐/预算/合规（玩法冲突处让位于上者） |
 | `docs/*.md` | 专题速查：定点坑/校验和/池布局/变换 op/ECL 语言与字节码/性能基线 |
-| `docs/archive/{specs,plans}/` | 各切片的设计 spec 与实施计划（历史记录） |
+| `docs/archive/specs/` | 历史切片设计 spec（仅供查证；旧计划与实验转储留 Git 历史） |
