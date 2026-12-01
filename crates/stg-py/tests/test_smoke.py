@@ -11,34 +11,40 @@ def make(n=4, threads=2, cap=256, seed=0, **kw):
     return stg_rl.VecEnv(n, threads, {"game": img}, [stg_rl.Start("game", mark=15)], bullets_cap=cap, seed=seed, **kw)
 
 
-def test_bullet_warning_once_per_episode_and_batch(caplog):
+@pytest.mark.parametrize("summary", [False, True])
+def test_bullet_warning_once_per_episode_and_batch(caplog, summary):
     src = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text()
     image = stg_rl.compile_sources([("dense.ecl", src.replace("__DENSITY__", "3"))])
     env = stg_rl.VecEnv(2, 2, {"dense": image}, [stg_rl.Start("dense")],
                         bullets_cap=1, max_frames=8, warmup_max=0, warn_bullet_overflow=True)
     caplog.set_level(logging.WARNING, logger="stg_rl")
     actions = np.zeros(2, dtype=np.uint32)
+    near = np.empty(2, dtype=np.float32)
+    def step(env):
+        if summary:
+            return env.step_masked_summary(actions, [True, True], near)
+        return env.step(actions)
     env.reset()
     for _ in range(4):
-        env.step(actions)
+        step(env)
     assert len(caplog.records) == 1
     assert "本批 2 个环境首次超限" in caplog.records[0].message
     for _ in range(4):
-        env.step(actions)
+        step(env)
     assert np.all(env.buffers["done"] == 3)
     assert len(caplog.records) == 1
     for _ in range(4):
-        env.step(actions)
+        step(env)
     assert len(caplog.records) == 2  # automatic reset starts a new warning allowance
     env.reset()
     for _ in range(4):
-        env.step(actions)
+        step(env)
     assert len(caplog.records) == 3  # explicit reset does too
 
     quiet = stg_rl.VecEnv(2, 2, {"dense": image}, [stg_rl.Start("dense")], bullets_cap=1)
     quiet.reset()
     for _ in range(4):
-        quiet.step(actions)
+        step(quiet)
     assert len(caplog.records) == 3
 
 
@@ -124,6 +130,103 @@ def test_enemy_invulnerability_defaults_and_overrides_across_episode_starts(tmp_
             assert (hits == 0) == expected_invulnerable
             b = env.step([0])
             assert b["done"][0] == 3
+
+
+@pytest.mark.parametrize("override", [False, True, None])
+def test_fixed_start_indices_match_separate_envs(override):
+    image = stg_rl.compile_bundled("game")
+    images = {"game": image}
+    starts = [stg_rl.Start("game", mark=10, rank=1), stg_rl.Start("game", mark=15, rank=3)]
+    assignments = [0, 1, 0, 1]
+    options = dict(max_frames=24, warmup_max=60, seed=5, bullets_cap=256,
+                   force_enemy_invulnerable=override)
+    fixed = stg_rl.VecEnv(4, 4, images, starts, fixed_start_indices=assignments, **options)
+    singles = [stg_rl.VecEnv(2, 1, images, [start], **options) for start in starts]
+    fixed.reset()
+    for env in singles:
+        env.reset()
+    rng = np.random.default_rng(5)
+    for step in range(96):
+        assert fixed.current_start_indices() == assignments
+        for group, env in enumerate(singles):
+            for local, slot in enumerate(range(group, 4, 2)):
+                a, b = fixed.buffers, env.buffers
+                assert a["start_index"][slot] == (group if step else 0) and b["start_index"][local] == 0
+                for key in ("bullets", "items"):
+                    lo, hi = a[key + "_offsets"][slot:slot + 2]
+                    left, right = b[key + "_offsets"][local:local + 2]
+                    np.testing.assert_array_equal(a[key][lo:hi], b[key][left:right])
+                for key in ("enemies", "lasers"):
+                    count = a[key + "_count"][slot]
+                    assert count == b[key + "_count"][local]
+                    np.testing.assert_array_equal(a[key][slot, :count], b[key][local, :count])
+                for key in ("frame", "phase", "player", "events", "done", "ep_frames",
+                            "warmup_retries", "bullets_total", "bullets_dropped"):
+                    np.testing.assert_array_equal(a[key][slot], b[key][local])
+        actions = rng.integers(0, 128, size=4, dtype=np.uint32)
+        fixed.step(actions)
+        for group, env in enumerate(singles):
+            env.step(actions[group::2].copy())
+    for invalid in ([0], [0, 1, 0, 2], [0, 1, 0, -1]):
+        with pytest.raises(ValueError):
+            stg_rl.VecEnv(4, 1, images, starts, fixed_start_indices=invalid, **options)
+
+
+def test_eval_slot_reassignment_matches_fresh_vecenv():
+    image = stg_rl.compile_bundled("game")
+    images = {"game": image}
+    starts = [stg_rl.Start("game", mark=10, rank=1), stg_rl.Start("game", mark=15, rank=3)]
+    options = dict(max_frames=24, warmup_max=60, seed=5, bullets_cap=256)
+    pool = stg_rl.VecEnv(4, 4, images, starts, **options)
+    refs = [stg_rl.VecEnv(2, 1, images, [start], **options) for start in starts]
+    pool.reset()
+    for env in refs:
+        env.reset()
+
+    def compare(slot, group, replica):
+        a, b = pool.buffers, refs[group].buffers
+        for key in ("bullets", "items"):
+            lo, hi = a[key + "_offsets"][slot:slot + 2]
+            left, right = b[key + "_offsets"][replica:replica + 2]
+            np.testing.assert_array_equal(a[key][lo:hi], b[key][left:right])
+        for key in ("enemies", "lasers"):
+            count = a[key + "_count"][slot]
+            assert count == b[key + "_count"][replica]
+            np.testing.assert_array_equal(a[key][slot, :count], b[key][replica, :count])
+        for key in ("frame", "phase", "player", "events", "done", "ep_frames",
+                    "warmup_retries", "bullets_total", "bullets_dropped"):
+            np.testing.assert_array_equal(a[key][slot], b[key][replica])
+
+    pool.reset_eval_slots([3, 0, 2, 1], [0, 1, 0, -1], [1, 0, 0, 0])
+    for step in range(6):
+        compare(3, 0, 1)
+        compare(2, 0, 0)
+        compare(0, 1, 0)
+        assert pool.buffers["done"][1] == 0
+        assert pool.buffers["frame"][1] == 0
+        assert pool.buffers["start_index"][1] == -1
+        assert np.diff(pool.buffers["bullets_offsets"])[1] == 0
+        pool.step([1, 127, 2, 4])
+        refs[0].step([2, 4])
+        refs[1].step([1, 8])
+
+    # Reassignment to the same seed must forget the previously executed frames,
+    # without changing an unselected slot's observation or seed stream.
+    refs[1] = stg_rl.VecEnv(2, 1, images, [starts[1]], **options)
+    refs[1].reset()
+    pool.reset_eval_slots([1, 0, 3], [1, -1, 1], [1, 0, 0])
+    for bad in [([2, 2], [0, 1], [0, 0]), ([8], [0], [0]), ([2], [2], [0]),
+                ([2], [-2], [0]), ([2], [0], []), ([2], [0], [-1])]:
+        with pytest.raises(ValueError):
+            pool.reset_eval_slots(*bad)
+    for step in range(30):
+        compare(2, 0, 0)
+        compare(1, 1, 1)
+        compare(3, 1, 0)
+        assert pool.buffers["done"][0] == 0
+        pool.step([127, 8, 2, 1])
+        refs[0].step([2, 4])
+        refs[1].step([1, 8])
 
 
 def test_reset_step_shapes_and_done():
@@ -333,3 +436,119 @@ sub main() {
         assert count == want
     with pytest.raises(ValueError, match="collision_mode"):
         stg_rl.VecEnv(1, 1, {"test": image}, [stg_rl.Start("test")], collision_mode="INVALID")
+
+
+def test_step_masked_freezes_ready_observation_after_terminal():
+    env = make(n=2, max_frames=2, warmup_max=0)
+    reference = make(n=2, max_frames=2, warmup_max=0)
+    actions = np.zeros(2, dtype=np.uint32)
+    env.reset()
+    reference.reset()
+    for _ in range(2):
+        env.step(actions)
+        reference.step(actions)
+    assert env.buffers["done"][0] == 3
+
+    def observation(buf):
+        fixed = ("player", "enemies", "enemies_count", "lasers", "lasers_count",
+                 "frame", "phase", "bullets_total", "bullets_dropped")
+        out = {k: buf[k][0].copy() for k in fixed}
+        for key in ("bullets", "items"):
+            start, stop = buf[key + "_offsets"][:2]
+            out[key] = buf[key][start:stop].copy()
+        return out
+
+    expected = observation(env.buffers)
+    for _ in range(3):
+        buf = env.step_masked(actions, [False, True])
+        assert buf["done"][0] == 0
+        assert not buf["events"][0].any()
+        assert buf["ep_frames"][0] == 0
+        for k, value in observation(buf).items():
+            np.testing.assert_array_equal(value, expected[k])
+    assert buf["ep_frames"][1] == 1
+    with pytest.raises(ValueError):
+        env.step_masked(actions, [True])
+    env.step(actions)
+    reference.step(actions)
+    for k, value in observation(env.buffers).items():
+        np.testing.assert_array_equal(value, observation(reference.buffers)[k])
+
+
+@pytest.mark.parametrize("fused_norm", [False, True])
+def test_summary_masked_matches_full_ticks_and_rematerializes_entities(fused_norm):
+    dense = (Path(__file__).parents[2] / "stg-harness/scenes/rl_dense.ecl").read_text()
+    image = stg_rl.compile_sources([("dense.ecl", dense.replace("__DENSITY__", "3"))])
+    args = (4, 2, {"dense": image}, [stg_rl.Start("dense")])
+    opts = dict(bullets_cap=8, max_frames=12, warmup_max=0, seed=42)
+    ref, compact = [stg_rl.VecEnv(*args, **opts) for _ in range(2)]
+    ref.reset()
+    compact.reset()
+    near = np.empty(4, dtype=np.float32)
+    a = np.zeros(4, dtype=np.uint32)
+    summary_keys = ("player", "frame", "phase", "events", "done", "ep_frames",
+                    "warmup_retries", "start_index", "bullets_total", "bullets_dropped")
+
+    def compare_full(expected, actual):
+        for k in summary_keys + ("bullets_offsets", "items_offsets", "enemies_count", "lasers_count"):
+            np.testing.assert_array_equal(actual[k], expected[k])
+        for key in ("bullets", "items"):
+            count = expected[key + "_offsets"][-1]
+            np.testing.assert_array_equal(actual[key][:count], expected[key][:count])
+        for key in ("enemies", "lasers"):
+            for i, count in enumerate(expected[key + "_count"]):
+                np.testing.assert_array_equal(actual[key][i, :count], expected[key][i, :count])
+
+    def fx(rows, table, field):
+        off = stg_rl.OFFSETS[table][field][0]
+        return rows[..., off:off + 4].copy().view("<i4").squeeze(-1).astype(np.float32) / np.float32(65536)
+
+    saw_drop = saw_done = False
+    for t in range(60):
+        mask = np.array([t % 3 != 2, True, t % 2 == 0, t % 4 == 0])
+        a[:] = [0, t % 2, 0, 0]
+        expected = ref.step_masked(a, mask)
+        if t % 3 == 2:
+            compare_full(expected, compact.step_masked(a, mask))
+        else:
+            actual = compact.step_masked_summary(a, mask, near, fused_norm=fused_norm)
+            for k in summary_keys:
+                np.testing.assert_array_equal(actual[k], expected[k])
+            player_x, player_y, hit_r = (fx(expected["player"], "player", k)
+                                        for k in ("x", "y", "hit_radius"))
+            for i in range(4):
+                lo, hi = expected["bullets_offsets"][i:i + 2]
+                rows = expected["bullets"][lo:hi]
+                flags = rows[:, stg_rl.OFFSETS["bullets"]["flags"][0]]
+                rows = rows[(flags & 1) != 0]
+                if not len(rows) or not mask[i] or expected["start_index"][i] < 0:
+                    assert np.isinf(near[i])
+                    continue
+                dx = fx(rows, "bullets", "x") - player_x[i]
+                dy = fx(rows, "bullets", "y") - player_y[i]
+                # Emulate the CPU norm's fused second square with an exact
+                # float64 intermediate, rounded once to float32.
+                d2 = ((dy.astype(np.float64)**2 + (dx * dx).astype(np.float64)).astype(np.float32)
+                      if fused_norm else dx * dx + dy * dy)
+                edge = np.min(np.sqrt(d2) - fx(rows, "bullets", "radius") - hit_r[i])
+                assert near[i] == edge
+        saw_drop |= np.any(expected["bullets_dropped"] > 0)
+        saw_done |= np.any(expected["done"] != 0)
+        if t in (22, 40):
+            starts = [0, -1] if t == 22 else [0, 0]
+            compare_full(ref.reset_eval_slots([1, 3], starts, [2, 3]),
+                         compact.reset_eval_slots([1, 3], starts, [2, 3]))
+    assert saw_drop and saw_done
+    compare_full(ref.step(a), compact.step(a))
+
+    # Reject invalid output instead of silently allocating a separate array.
+    wrong = np.empty(4, dtype=np.float64)
+    with pytest.raises(ValueError):
+        compact.step_masked_summary(a, mask, wrong)
+    wrong = np.empty(8, dtype=np.float32)[::2]
+    with pytest.raises(ValueError):
+        compact.step_masked_summary(a, mask, wrong)
+    wrong = np.empty(4, dtype=np.float32)
+    wrong.flags.writeable = False
+    with pytest.raises(ValueError):
+        compact.step_masked_summary(a, mask, wrong)

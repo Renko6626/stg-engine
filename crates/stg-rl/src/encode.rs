@@ -99,6 +99,8 @@ pub struct BulletScratch {
     sel: Vec<(i64, u16)>,
     selected: [u64; BulletPool::CAP.div_ceil(64)],
     kin: Vec<Kin>,
+    used_words: usize,
+    use_selected: bool,
 }
 
 impl BulletScratch {
@@ -115,6 +117,8 @@ impl BulletScratch {
                 };
                 BulletPool::CAP
             ],
+            used_words: 0,
+            use_selected: false,
         }
     }
 }
@@ -158,17 +162,76 @@ fn write_bullets_inner<const PROFILE: bool>(
     rows: &mut [u8],
     scratch: &mut BulletScratch,
 ) -> (BulletStats, crate::profile::BulletProfile) {
-    use crate::profile::{BulletProfile, elapsed, start};
-    let mut profile = BulletProfile::default();
+    use crate::profile::{elapsed, start};
+    let (stats, mut profile) = select_bullets_for_csr::<PROFILE>(w, cap, scratch);
+    let rows_start = start::<PROFILE>();
+    let count = write_selected_bullets(w, scratch, rows);
+    debug_assert_eq!(count, stats.count);
+    profile.rows = elapsed(rows_start);
+    (stats, profile)
+}
+
+/// Phase 1 of direct CSR bullet encoding: count/select bullets and cache the
+/// selection window in `scratch` without materializing any 30-byte rows yet.
+pub fn select_bullets_for_csr<const PROFILE: bool>(
+    w: &World,
+    cap: usize,
+    scratch: &mut BulletScratch,
+) -> (BulletStats, crate::profile::BulletProfile) {
+    let mut profile = crate::profile::BulletProfile::default();
+    let v = w.view();
+    let b = v.bullets();
+    let p = &v.players()[0];
+    let BulletScratch {
+        sel,
+        selected,
+        used_words,
+        use_selected,
+        ..
+    } = scratch;
+    let (total, words) = select_bullets::<PROFILE>(b, p.x, p.y, cap, sel, selected, &mut profile);
+    *used_words = words.len();
+    *use_selected = total > cap;
+    let count = total.min(cap);
+    (
+        BulletStats {
+            count,
+            total,
+            dropped: total - count,
+        },
+        profile,
+    )
+}
+
+/// Phase 2 of direct CSR bullet encoding: write rows for the selection cached
+/// by [`select_bullets_for_csr`] directly into the caller's final CSR slice.
+pub fn write_selected_bullets(w: &World, scratch: &mut BulletScratch, rows: &mut [u8]) -> usize {
+    let b = w.view().bullets();
+    let words = if scratch.use_selected {
+        &scratch.selected[..scratch.used_words]
+    } else {
+        &b.alive_words()[..scratch.used_words]
+    };
+    write_bullet_rows(b, bullet_indices(words), rows, &mut scratch.kin)
+}
+
+/// Selection is shared with summary observations: even non-collidable bullets
+/// consume a slot in the nearest-centre cap; ties are broken by pool index.
+fn select_bullets<'a, const PROFILE: bool>(
+    b: &'a BulletPool,
+    px: Fx,
+    py: Fx,
+    cap: usize,
+    sel: &mut Vec<(i64, u16)>,
+    selected: &'a mut [u64],
+    profile: &mut crate::profile::BulletProfile,
+) -> (usize, &'a [u64]) {
+    use crate::profile::{elapsed, start};
     let gather_start = start::<PROFILE>();
     assert!(
         cap >= 1,
         "bullets cap 必须 >= 1（plan Global Constraints: 1..=8192，由 HELLO 校验）"
     );
-    let v = w.view();
-    let b = v.bullets();
-    let p = &v.players()[0];
-    let BulletScratch { sel, selected, kin } = scratch;
     let (mut total, mut used_words) = (0usize, 0usize);
     for (i, &word) in b.alive_words().iter().enumerate() {
         total += word.count_ones() as usize;
@@ -181,7 +244,7 @@ fn write_bullets_inner<const PROFILE: bool>(
         sel.clear();
         sel.extend(
             b.iter_alive()
-                .map(|i| (len_sq(b.x()[i] - p.x, b.y()[i] - p.y), i as u16)),
+                .map(|i| (len_sq(b.x()[i] - px, b.y()[i] - py), i as u16)),
         );
         profile.gather = elapsed(gather_start);
         let nearest_start = start::<PROFILE>();
@@ -198,14 +261,17 @@ fn write_bullets_inner<const PROFILE: bool>(
     } else {
         profile.gather = elapsed(gather_start);
     }
-    let rows_start = start::<PROFILE>();
     let words = if total > cap {
         &selected[..used_words]
     } else {
         &b.alive_words()[..used_words]
     };
+    (total, words)
+}
+
+fn bullet_indices(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
     // Counting already located the last live word: do not re-scan the empty tail.
-    let indices = words.iter().enumerate().flat_map(|(w, &word)| {
+    words.iter().enumerate().flat_map(|(w, &word)| {
         let mut bits = word;
         std::iter::from_fn(move || {
             if bits == 0 {
@@ -215,16 +281,49 @@ fn write_bullets_inner<const PROFILE: bool>(
             bits &= bits - 1;
             Some(i)
         })
-    });
-    let count = write_bullet_rows(b, indices, rows, kin);
-    profile.rows = elapsed(rows_start);
+    })
+}
+
+/// EpisodeTracker's nearest collidable bullet edge, over exactly the full
+/// observation's capped set. Decode Q16.16 to f32 before subtracting coordinates
+/// and radii, matching the Python observation arithmetic (including rounding).
+pub fn bullet_summary<const FUSED_NORM: bool>(
+    w: &World,
+    cap: usize,
+    scratch: &mut BulletScratch,
+) -> (BulletStats, f32) {
+    let v = w.view();
+    let b = v.bullets();
+    let p = &v.players()[0];
+    let BulletScratch { sel, selected, .. } = scratch;
+    let (total, words) =
+        select_bullets::<false>(b, p.x, p.y, cap, sel, selected, &mut Default::default());
+    let fx = |x: Fx| x.raw() as f32 * (1.0 / 65536.0);
+    let (px, py, pr) = (fx(p.x), fx(p.y), fx(p.hit_radius));
+    let mut near = f32::INFINITY;
+    for i in bullet_indices(words) {
+        if b.delay()[i] != 0 {
+            continue;
+        }
+        let dx = fx(b.x()[i]) - px;
+        let dy = fx(b.y()[i]) - py;
+        // PyTorch CPU vector norm accumulates the second square using FMA;
+        // CUDA's width-two reduction combines one rounded square per lane.
+        let d2 = if FUSED_NORM {
+            dy.mul_add(dy, dx * dx)
+        } else {
+            dx * dx + dy * dy
+        };
+        near = near.min(d2.sqrt() - fx(b.radius()[i]) - pr);
+    }
+    let count = total.min(cap);
     (
         BulletStats {
             count,
             total,
             dropped: total - count,
         },
-        profile,
+        near,
     )
 }
 
@@ -235,12 +334,18 @@ fn write_bullet_rows(
     rows: &mut [u8],
     kin: &mut [Kin],
 ) -> usize {
+    let bx = b.x();
+    let by = b.y();
+    let bvx = b.vx();
+    let bvy = b.vy();
+    let br = b.radius();
+    let bdelay = b.delay();
+    let bgrazed = b.grazed_by();
+    let bsprite = b.sprite();
     let mut count = 0;
-    for (k, i) in indices.enumerate() {
+    for (r, i) in rows.chunks_exact_mut(30).zip(indices) {
         count += 1;
-        let r = &mut rows[k * 30..(k + 1) * 30];
-        r.fill(0);
-        let (vx, vy) = (b.vx()[i], b.vy()[i]);
+        let (vx, vy) = (bvx[i], bvy[i]);
         let m = &mut kin[i];
         if m.vx != vx.raw() || m.vy != vy.raw() {
             *m = Kin {
@@ -250,18 +355,18 @@ fn write_bullet_rows(
                 angle: atan2(vy, vx).raw(),
             };
         }
-        put_i32(r, off::bullet::X, b.x()[i].raw());
-        put_i32(r, off::bullet::Y, b.y()[i].raw());
+        // All 30 bytes (0..30) are written explicitly; no redundant r.fill(0).
+        put_i32(r, off::bullet::X, bx[i].raw());
+        put_i32(r, off::bullet::Y, by[i].raw());
         put_i32(r, off::bullet::VX, vx.raw());
         put_i32(r, off::bullet::VY, vy.raw());
         put_i32(r, off::bullet::SPEED, m.speed);
         put_u16(r, off::bullet::ANGLE, m.angle);
-        put_i32(r, off::bullet::RADIUS, b.radius()[i].raw());
-        let delay = b.delay()[i];
-        r[off::bullet::FLAGS] =
-            u8::from(delay == 0) | 2 | (u8::from(b.grazed_by()[i] & 1 != 0) << 2);
+        put_i32(r, off::bullet::RADIUS, br[i].raw());
+        let delay = bdelay[i];
+        r[off::bullet::FLAGS] = u8::from(delay == 0) | 2 | (u8::from(bgrazed[i] & 1 != 0) << 2);
         r[off::bullet::STATE] = u8::from(delay == 0);
-        put_u16(r, off::bullet::TYPE, b.sprite()[i]);
+        put_u16(r, off::bullet::TYPE, bsprite[i]);
     }
     count
 }
@@ -375,27 +480,46 @@ pub fn write_lasers(w: &World, rows: &mut [u8]) -> usize {
     k
 }
 
+/// Count visible items matching [`write_items`] (capped at `ITEMS_CAP`, excluding `MAGNET_PICKED`).
+pub fn count_items(w: &World) -> usize {
+    let it = w.view().items();
+    let mag = it.magnet_to();
+    let mut k = 0;
+    for i in it.iter_alive() {
+        if mag[i] == MAGNET_PICKED {
+            continue;
+        }
+        k += 1;
+        if k == ITEMS_CAP {
+            break;
+        }
+    }
+    k
+}
+
 pub fn write_items(w: &World, rows: &mut [u8]) -> usize {
     let it = w.view().items();
+    let ix = it.x();
+    let iy = it.y();
+    let ivx = it.vx();
+    let ivy = it.vy();
+    let itype = it.item_type();
+    let imag = it.magnet_to();
     let mut k = 0;
     for i in it.iter_alive() {
         // MAGNET_PICKED（0xFE）只在同帧相位 7→9 之间短暂存在：相位 7 `settle` 标它并
         // 入账，相位 9 `cleanup` 回收全槽。`step` 返回后它已不在存活集里，故此分支纯属
         // 防御性——但保留它才能保证行数 = proto 侧可见道具数这条契约在相位中途也成立。
-        if k == ITEMS_CAP || it.magnet_to()[i] == MAGNET_PICKED {
+        if k == ITEMS_CAP || imag[i] == MAGNET_PICKED {
             continue;
         }
         let r = &mut rows[k * 18..(k + 1) * 18];
-        r.fill(0);
-        put_i32(r, off::item::X, it.x()[i].raw());
-        put_i32(r, off::item::Y, it.y()[i].raw());
-        put_i32(r, off::item::VX, it.vx()[i].raw());
-        put_i32(r, off::item::VY, it.vy()[i].raw());
-        r[off::item::KIND] = ITEM_KIND
-            .get(it.item_type()[i] as usize)
-            .copied()
-            .unwrap_or(0);
-        r[off::item::FLAGS] = u8::from(it.magnet_to()[i] != MAGNET_NONE);
+        put_i32(r, off::item::X, ix[i].raw());
+        put_i32(r, off::item::Y, iy[i].raw());
+        put_i32(r, off::item::VX, ivx[i].raw());
+        put_i32(r, off::item::VY, ivy[i].raw());
+        r[off::item::KIND] = ITEM_KIND.get(itype[i] as usize).copied().unwrap_or(0);
+        r[off::item::FLAGS] = u8::from(imag[i] != MAGNET_NONE);
         k += 1;
     }
     k

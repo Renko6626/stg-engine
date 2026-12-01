@@ -181,7 +181,7 @@ struct NativeVecEnv(vec_env::VecEnv);
 #[pymethods]
 impl NativeVecEnv {
     #[new]
-    #[pyo3(signature = (num_envs, threads, images, starts, frame_skip, max_frames, warmup_max, end_on, bullets_cap, seed, collision_mode="LEGACY", graze_enabled=true, force_enemy_invulnerable=None))]
+    #[pyo3(signature = (num_envs, threads, images, starts, frame_skip, max_frames, warmup_max, end_on, bullets_cap, seed, collision_mode="LEGACY", graze_enabled=true, force_enemy_invulnerable=None, *, fixed_start_indices=None))]
     #[allow(clippy::too_many_arguments)] // Python 侧构造参数逐个显式，拆结构体反而绕
     fn new(
         num_envs: usize,
@@ -197,6 +197,7 @@ impl NativeVecEnv {
         collision_mode: &str,
         graze_enabled: bool,
         force_enemy_invulnerable: Option<bool>,
+        fixed_start_indices: Option<Vec<usize>>,
     ) -> PyResult<Self> {
         let images = images
             .into_iter()
@@ -240,9 +241,14 @@ impl NativeVecEnv {
             bullets_cap,
             seed,
         };
-        vec_env::VecEnv::new(cfg, num_envs, threads)
-            .map(Self)
-            .map_err(PyValueError::new_err)
+        vec_env::VecEnv::new_with_fixed_starts(
+            cfg,
+            num_envs,
+            threads,
+            fixed_start_indices.as_deref(),
+        )
+        .map(Self)
+        .map_err(PyValueError::new_err)
     }
 
     fn reset(&mut self, py: Python<'_>, bufs: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -250,6 +256,23 @@ impl NativeVecEnv {
         let mut set = owned.as_set().map_err(PyValueError::new_err)?;
         py.detach(|| self.0.reset(&mut set))
             .map_err(PyValueError::new_err)
+    }
+
+    fn reset_eval_slots(
+        &mut self,
+        py: Python<'_>,
+        slots: Vec<usize>,
+        start_indices: Vec<i32>,
+        replica_ids: Vec<u32>,
+        bufs: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        let mut owned = OwnedBufs::new(bufs)?;
+        let mut set = owned.as_set().map_err(PyValueError::new_err)?;
+        py.detach(|| {
+            self.0
+                .reset_eval_slots(&slots, &start_indices, &replica_ids, &mut set)
+        })
+        .map_err(PyValueError::new_err)
     }
 
     fn step(
@@ -269,6 +292,68 @@ impl NativeVecEnv {
         let mut set = owned.as_set().map_err(PyValueError::new_err)?;
         py.detach(|| self.0.step(actions, &mut set))
             .map_err(PyValueError::new_err)
+    }
+
+    fn step_masked(
+        &mut self,
+        py: Python<'_>,
+        actions: Bound<'_, PyArray1<u32>>,
+        active: Bound<'_, PyArray1<bool>>,
+        bufs: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        let actions = actions
+            .try_readonly()
+            .map_err(|e| PyValueError::new_err(format!("actions: {e}")))?;
+        let actions = actions
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("actions: 需要 C 连续 uint32 数组"))?;
+        let active = active
+            .try_readonly()
+            .map_err(|e| PyValueError::new_err(format!("active: {e}")))?;
+        let active = active
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("active: 需要 C 连续 bool 数组"))?;
+        let mut owned = OwnedBufs::new(bufs)?;
+        let mut set = owned.as_set().map_err(PyValueError::new_err)?;
+        py.detach(|| self.0.step_masked(actions, active, &mut set))
+            .map_err(PyValueError::new_err)
+    }
+
+    #[pyo3(signature = (actions, active, near_edge, bufs, fused_norm=true))]
+    fn step_masked_summary(
+        &mut self,
+        py: Python<'_>,
+        actions: Bound<'_, PyArray1<u32>>,
+        active: Bound<'_, PyArray1<bool>>,
+        near_edge: Bound<'_, PyArray1<f32>>,
+        bufs: &Bound<'_, PyDict>,
+        fused_norm: bool,
+    ) -> PyResult<()> {
+        let actions = actions
+            .try_readonly()
+            .map_err(|e| PyValueError::new_err(format!("actions: {e}")))?;
+        let actions = actions
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("actions: 需要 C 连续 uint32 数组"))?;
+        let active = active
+            .try_readonly()
+            .map_err(|e| PyValueError::new_err(format!("active: {e}")))?;
+        let active = active
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("active: 需要 C 连续 bool 数组"))?;
+        let mut near_edge = near_edge
+            .try_readwrite()
+            .map_err(|e| PyValueError::new_err(format!("near_edge: {e}")))?;
+        let near_edge = near_edge
+            .as_slice_mut()
+            .map_err(|_| PyValueError::new_err("near_edge: requires a contiguous float32 array"))?;
+        let mut owned = OwnedBufs::new(bufs)?;
+        let mut set = owned.as_set().map_err(PyValueError::new_err)?;
+        py.detach(|| {
+            self.0
+                .step_masked_summary(actions, active, near_edge, fused_norm, &mut set)
+        })
+        .map_err(PyValueError::new_err)
     }
 
     fn set_start_weights(&mut self, w: Vec<f64>) -> PyResult<()> {

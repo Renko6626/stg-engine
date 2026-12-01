@@ -155,13 +155,17 @@ class VecEnv:
                  max_frames: int = 3600, warmup_max: int = 120, end_on=_END_ON, bullets_cap: int = 1024,
                  seed: int = 0, buffers: dict | None = None, *, warn_bullet_overflow: bool = False,
                  collision_mode: str = "LEGACY", graze_enabled: bool = True,
-                 force_enemy_invulnerable: bool | None = None):
+                 force_enemy_invulnerable: bool | None = None, fixed_start_indices: list[int] | None = None):
         # `usize`/`u64` 参数对负数在 Rust 侧抛 OverflowError；按 spec §3 先在包装层拦成 ValueError。
         for name, v in (("num_envs", num_envs), ("threads", threads), ("frame_skip", frame_skip),
                         ("max_frames", max_frames), ("warmup_max", warmup_max),
                         ("bullets_cap", bullets_cap), ("seed", seed)):
             if v < 0:
                 raise ValueError(f"{name} 必须 >= 0，得 {v}")
+        if fixed_start_indices is not None:
+            fixed_start_indices = list(fixed_start_indices)
+            if len(fixed_start_indices) != num_envs or any(i < 0 or i >= len(starts) for i in fixed_start_indices):
+                raise ValueError("fixed_start_indices must contain one valid start index per env")
         names = list(images)
         for s in starts:
             if s.image not in images:
@@ -171,7 +175,7 @@ class VecEnv:
             num_envs, threads, [images[k] for k in names],
             [(names.index(s.image), s.mark, s.rank, float(s.weight)) for s in starts],
             frame_skip, max_frames, warmup_max, list(end_on), bullets_cap, seed,
-            collision_mode, graze_enabled, force_enemy_invulnerable)
+            collision_mode, graze_enabled, force_enemy_invulnerable, fixed_start_indices=fixed_start_indices)
         self.buffers = buffers if buffers is not None else alloc_buffers(num_envs, bullets_cap, backend="numpy")
         self._flat = _flat_numpy(self.buffers, num_envs, bullets_cap)
         # Host-only diagnostics: no allocation or array scan per step when disabled.
@@ -184,11 +188,64 @@ class VecEnv:
             self._warn_bullet_overflow()
         return self.buffers
 
+    def reset_eval_slots(self, slots, start_indices, replica_ids) -> dict:
+        """Cold-reset selected physical slots; start index -1 parks a slot.
+
+        Each replica uses the same seed as its index in a freshly reset
+        fixed-start VecEnv. Unselected slots keep their state and observations.
+        """
+        slots = list(slots)
+        start_indices = list(start_indices)
+        replica_ids = list(replica_ids)
+        if any(i < 0 or i >= self.num_envs for i in slots):
+            raise ValueError("invalid slot index")
+        if any(i < 0 or i > 0xffffffff for i in replica_ids):
+            raise ValueError("invalid replica id")
+        self._native.reset_eval_slots(slots, start_indices, replica_ids, self._flat)
+        if self._bullet_warned is not None:
+            self._bullet_warned[slots] = False
+            self._warn_bullet_overflow()
+        return self.buffers
+
     def step(self, actions) -> dict:
         a = actions.numpy() if hasattr(actions, "numpy") and not isinstance(actions, np.ndarray) else actions
         self._native.step(np.ascontiguousarray(a, dtype=np.uint32).reshape(-1), self._flat)
         if self._bullet_warned is not None:
             # done belongs to the old episode; returned observations already belong to the new one.
+            self._bullet_warned[self._flat["done"] != 0] = False
+            self._warn_bullet_overflow()
+        return self.buffers
+
+    def step_masked(self, actions, active) -> dict:
+        """Step selected slots; inactive slots keep their ready observations and emit no events/done."""
+        a = actions.numpy() if hasattr(actions, "numpy") and not isinstance(actions, np.ndarray) else actions
+        m = active.numpy() if hasattr(active, "numpy") and not isinstance(active, np.ndarray) else active
+        self._native.step_masked(np.ascontiguousarray(a, dtype=np.uint32).reshape(-1),
+                                 np.ascontiguousarray(m, dtype=np.bool_).reshape(-1), self._flat)
+        if self._bullet_warned is not None:
+            self._bullet_warned[self._flat["done"] != 0] = False
+            self._warn_bullet_overflow()
+        return self.buffers
+
+    def step_masked_summary(self, actions, active, near_edge, *, fused_norm: bool = True) -> dict:
+        """Step selected slots without encoding heavy observations.
+
+        The caller supplies a writable contiguous float32 array of shape
+        (num_envs,) for nearest collidable bullet edge distances. Inactive
+        rows return +inf. Player/frame/phase, transition statistics and
+        bullet totals are current; other entity buffers and CSR offsets
+        remain stale until a full step or reset. Fused norm matches the
+        two-coordinate CPU PyTorch norm; CUDA's separate-lane reduction uses
+        fused_norm=False.
+        """
+        a = actions.numpy() if hasattr(actions, "numpy") and not isinstance(actions, np.ndarray) else actions
+        m = active.numpy() if hasattr(active, "numpy") and not isinstance(active, np.ndarray) else active
+        near = near_edge.numpy() if hasattr(near_edge, "numpy") and not isinstance(near_edge, np.ndarray) else near_edge
+        if not isinstance(near, np.ndarray) or near.dtype != np.float32 or near.shape != (self.num_envs,):
+            raise ValueError("near_edge must be a float32 array of shape (num_envs,)")
+        self._native.step_masked_summary(np.ascontiguousarray(a, dtype=np.uint32).reshape(-1),
+                                 np.ascontiguousarray(m, dtype=np.bool_).reshape(-1), near, self._flat, fused_norm)
+        if self._bullet_warned is not None:
             self._bullet_warned[self._flat["done"] != 0] = False
             self._warn_bullet_overflow()
         return self.buffers

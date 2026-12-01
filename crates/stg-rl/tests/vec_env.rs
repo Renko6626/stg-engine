@@ -134,6 +134,36 @@ fn deterministic_across_thread_counts() {
 }
 
 #[test]
+fn fixed_starts_match_single_start_seed_streams() {
+    let mut cfg = game_cfg(5);
+    cfg.max_frames = 24;
+    for start_index in 0..cfg.starts.len() {
+        let mut single = cfg.clone();
+        single.starts = vec![cfg.starts[start_index].clone()];
+        let mut old = VecEnv::new(single, 4, 1).unwrap();
+        let mut fixed =
+            VecEnv::new_with_fixed_starts(cfg.clone(), 4, 4, Some(&[start_index; 4])).unwrap();
+        let (mut a, mut b) = (Owned::new(4, 256), Owned::new(4, 256));
+        old.reset(&mut a.view()).unwrap();
+        fixed.reset(&mut b.view()).unwrap();
+        for step in 0..96 {
+            assert_eq!(fixed.current_start_indices(), vec![start_index; 4]);
+            assert_eq!(
+                b.start_index,
+                vec![if step == 0 { 0 } else { start_index as i32 }; 4]
+            );
+            b.start_index.fill(0);
+            assert_eq!(a.digest(), b.digest(), "start {start_index}: step {step}");
+            let act = actions(step, 4);
+            old.step(&act, &mut a.view()).unwrap();
+            fixed.step(&act, &mut b.view()).unwrap();
+        }
+    }
+    assert!(VecEnv::new_with_fixed_starts(cfg.clone(), 2, 1, Some(&[0])).is_err());
+    assert!(VecEnv::new_with_fixed_starts(cfg, 2, 1, Some(&[0, 2])).is_err());
+}
+
+#[test]
 fn custom_image_tables_reach_boot_warmup_steps_and_observations() {
     let mut table = build_tables_v0();
     table.color_stride = 8;
@@ -690,4 +720,62 @@ fn current_start_indices_follow_reset_without_changing_terminal_buffer() {
     assert!(buf.done.iter().all(|&x| x != 0));
     assert_eq!(buf.start_index, vec![1; 4]);
     assert_eq!(env.current_start_indices(), vec![0; 4]);
+}
+
+#[test]
+fn summary_ticks_restore_full_observation_without_advancing_frozen_slots() {
+    let n = 4;
+    let mut cfg = game_cfg(13);
+    cfg.bullets_cap = 8;
+    cfg.max_frames = 24;
+    let mut a = VecEnv::new(cfg.clone(), n, 1).unwrap();
+    let mut b = VecEnv::new(cfg, n, 4).unwrap();
+    let (mut ba, mut bb) = (Owned::new(n, 8), Owned::new(n, 8));
+    let mut near = vec![0.0; n];
+    let mut saw_done = false;
+    let mut saw_drop = false;
+    a.reset(&mut ba.view()).unwrap();
+    b.reset(&mut bb.view()).unwrap();
+    for t in 0..100 {
+        let mask = [t % 4 != 3, true, t % 5 != 0, t % 3 != 0];
+        let act = actions(t, n);
+        a.step_masked(&act, &mask, &mut ba.view()).unwrap();
+        if t % 4 != 3 {
+            b.step_masked_summary(&act, &mask, &mut near, true, &mut bb.view())
+                .unwrap();
+            assert_eq!(ba.player, bb.player);
+            assert_eq!(ba.frame, bb.frame);
+            assert_eq!(ba.phase, bb.phase);
+            assert_eq!(ba.events, bb.events);
+            assert_eq!(ba.done, bb.done);
+            assert_eq!(ba.ep_frames, bb.ep_frames);
+            assert_eq!(ba.warmup_retries, bb.warmup_retries);
+            assert_eq!(ba.start_index, bb.start_index);
+            assert_eq!(ba.bullets_total, bb.bullets_total);
+            assert_eq!(ba.bullets_dropped, bb.bullets_dropped);
+            // A summary cannot overwrite CSR offsets/rows; next full step
+            // below must refresh even slots that have stopped advancing.
+            assert!(
+                near.iter()
+                    .zip(mask)
+                    .all(|(&d, active)| active || d == f32::INFINITY)
+            );
+        } else {
+            b.step_masked(&act, &mask, &mut bb.view()).unwrap();
+            assert_eq!(ba.digest(), bb.digest(), "tick {t}");
+        }
+        if t == 50 || t == 80 {
+            // Partial reset also needs to materialize unassigned dirty slots.
+            let starts = if t == 50 { [1, -1] } else { [1, 0] };
+            a.reset_eval_slots(&[2, 3], &starts, &[0, 1], &mut ba.view())
+                .unwrap();
+            b.reset_eval_slots(&[2, 3], &starts, &[0, 1], &mut bb.view())
+                .unwrap();
+            assert_eq!(ba.digest(), bb.digest(), "partial reset {t}");
+        }
+        saw_done |= ba.done.iter().any(|&d| d != 0);
+        saw_drop |= ba.bullets_dropped.iter().any(|&d| d != 0);
+    }
+    assert!(saw_done);
+    assert!(saw_drop);
 }

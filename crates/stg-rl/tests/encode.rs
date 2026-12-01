@@ -49,9 +49,34 @@ fn bullet(
     grazed: u8,
     sprite: u16,
 ) {
+    bullet_fx(
+        w,
+        Fx::from_int(x),
+        Fx::from_int(y),
+        vx,
+        vy,
+        radius,
+        delay,
+        grazed,
+        sprite,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bullet_fx(
+    w: &mut World,
+    x: Fx,
+    y: Fx,
+    vx: i32,
+    vy: i32,
+    radius: i32,
+    delay: u8,
+    grazed: u8,
+    sprite: u16,
+) {
     w.body.create_bullet(stg_core::bullets::BulletInit {
-        x: Fx::from_int(x),
-        y: Fx::from_int(y),
+        x,
+        y,
         vx: Fx::from_int(vx),
         vy: Fx::from_int(vy),
         speed: Fx::ZERO,
@@ -564,4 +589,55 @@ fn phase_bit_literals_match_proto() {
         PHASE_PLAYER_CONTROLLABLE, 0x40,
         "AP_PHASE_PLAYER_CONTROLLABLE = 1<<6"
     );
+}
+
+#[test]
+fn bullet_summary_respects_cap_ties_delay_and_edge_thresholds() {
+    let mut scratch = BulletScratch::new();
+    let mut w = World::new(1);
+    w.body.set_player_hit_radius(0, Fx::from_int(1));
+    bullet(&mut w, 8, 384, 0, 0, 4, 2, 0, 0);
+    bullet(&mut w, -8, 384, 0, 0, 3, 0, 1, 0);
+    // A larger radius is closer by edge, but excluded by the centre cap.
+    bullet(&mut w, 12, 384, 0, 0, 9, 0, 0, 0);
+    for (cap, expected) in [(1, f32::INFINITY), (2, 4.0), (3, 2.0), (4, 2.0)] {
+        let (stats, edge) = bullet_summary::<true>(&w, cap, &mut scratch);
+        assert_eq!(
+            (stats.count, stats.total, stats.dropped),
+            (cap.min(3), 3, 3 - cap.min(3))
+        );
+        assert_eq!(edge, expected);
+    }
+    for threshold in [4, 12, 24] {
+        let mut w = World::new(1);
+        bullet(&mut w, threshold + 4, 384, 0, 0, 3, 0, 0, 0);
+        for raw_delta in [-1, 0, 1] {
+            w.body
+                .set_player_hit_radius(0, Fx::from_raw(65536 + raw_delta));
+            let (_, edge) = bullet_summary::<true>(&w, 1, &mut scratch);
+            assert_eq!(edge, threshold as f32 - raw_delta as f32 / 65536.0);
+            assert_eq!(edge < threshold as f32, raw_delta > 0);
+        }
+    }
+    let (stats, edge) = bullet_summary::<true>(&World::new(1), 1, &mut scratch);
+    assert_eq!(stats.count, 0);
+    assert_eq!(edge, f32::INFINITY);
+}
+
+#[test]
+fn bullet_summary_norm_modes_distinguish_rounding_at_thresholds() {
+    let mut scratch = BulletScratch::new();
+    for (x, y, pr, threshold, fused_close) in [
+        (-609513, 26438833, 952650, 4.0, false),
+        (-609513, 26438833, 428362, 12.0, false),
+        (1852416, 26449866, 484460, 24.0, true),
+    ] {
+        let mut w = World::new(1);
+        w.body.set_player_hit_radius(0, Fx::from_raw(pr));
+        bullet_fx(&mut w, Fx::from_raw(x), Fx::from_raw(y), 0, 0, 3, 0, 0, 0);
+        let (_, fused) = bullet_summary::<true>(&w, 1, &mut scratch);
+        let (_, separate) = bullet_summary::<false>(&w, 1, &mut scratch);
+        assert_eq!(fused < threshold, fused_close);
+        assert_eq!(separate < threshold, !fused_close);
+    }
 }

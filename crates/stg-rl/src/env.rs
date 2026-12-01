@@ -356,6 +356,7 @@ pub struct Env {
     weights: Arc<Vec<f64>>,
     cache: Arc<BootCache>,
     env_index: u32,
+    fixed_start_index: Option<usize>,
     counter: u64,
     world: Box<World>,
     start_index: usize,
@@ -374,12 +375,22 @@ impl Env {
     /// `env_index` 进种子流（同 config 的不同 env 各自独立）。**构造即 reset**；
     /// `VecEnv::reset` 会再开一局（counter +1、多一次预热），见 `VecEnv::reset` 文档。
     pub fn new(cfg: Arc<EnvConfig>, env_index: u32, cache: Arc<BootCache>) -> Env {
+        Self::new_with_start(cfg, env_index, cache, None)
+    }
+
+    pub(crate) fn new_with_start(
+        cfg: Arc<EnvConfig>,
+        env_index: u32,
+        cache: Arc<BootCache>,
+        fixed_start_index: Option<usize>,
+    ) -> Env {
         let weights = Arc::new(cfg.starts.iter().map(|s| s.weight).collect::<Vec<f64>>());
         let mut env = Env {
             cfg,
             weights,
             cache,
             env_index,
+            fixed_start_index,
             counter: 0,
             world: World::new(0),
             start_index: 0,
@@ -393,6 +404,16 @@ impl Env {
         };
         env.reset();
         env
+    }
+
+    /// Reuse the world allocation, starting the same seed stream as a fresh
+    /// fixed-start VecEnv after its first explicit reset.
+    pub(crate) fn reset_eval(&mut self, start_index: usize, replica_id: u32) {
+        self.env_index = replica_id;
+        self.fixed_start_index = Some(start_index);
+        self.counter = 1;
+        self.hit_extra = Fx::ZERO;
+        self.reset();
     }
 
     /// 课程学习：改起点采样权重（下一次 `reset` 生效）。
@@ -451,17 +472,20 @@ impl Env {
         self.counter += 1;
 
         // 起点加权采样：整数外的唯一浮点（断层线以上，相同位级运算保证确定性）。
-        let sum: f64 = self.weights.iter().sum();
-        let u = ((splitmix64(s ^ 1) >> 11) as f64) / ((1u64 << 53) as f64);
-        let mut cum = 0.0f64;
-        let mut chosen = self.weights.len().saturating_sub(1);
-        for (i, &w) in self.weights.iter().enumerate() {
-            cum += w;
-            if u * sum < cum {
-                chosen = i;
-                break;
+        let chosen = self.fixed_start_index.unwrap_or_else(|| {
+            let sum: f64 = self.weights.iter().sum();
+            let u = ((splitmix64(s ^ 1) >> 11) as f64) / ((1u64 << 53) as f64);
+            let mut cum = 0.0f64;
+            let mut chosen = self.weights.len().saturating_sub(1);
+            for (i, &w) in self.weights.iter().enumerate() {
+                cum += w;
+                if u * sum < cum {
+                    chosen = i;
+                    break;
+                }
             }
-        }
+            chosen
+        });
         self.start_index = chosen;
         let start = self.cfg.starts[chosen].clone();
         let image = &self.cfg.images[start.image];
@@ -472,7 +496,7 @@ impl Env {
             // 每轮都从模板锁外 `copy_into` 覆盖 env 自有的 Box：绝不在失败世界上续跑，
             // 也不再每轮 `World::new`（~1MB alloc）——Box 地址整局存活期不变。
             let tmpl = self.cache.template(&self.cfg, &start);
-            tmpl.copy_into(&mut self.world);
+            tmpl.reset_from_template(&mut self.world);
             self.world.reseed(seed);
             let k = if retry == MAX_WARMUP_RETRIES {
                 0
