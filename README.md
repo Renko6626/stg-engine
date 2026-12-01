@@ -23,7 +23,7 @@ step: world[n+1] = step(world[n], static_ecl, input_frame[n])
 ## 当前状态
 
 Phase 1 = `stg-core` + `stg-ecl-compiler` + `stg-harness`。DoD = 金向量在 x86_64 与 aarch64 上
-逐帧校验和一致——**这条流水线从第一天起就是绿的，每个切片都过三平台对拍**。
+逐帧校验和一致。三平台确定性检查由CI执行；当前工作区改动是否已通过跨平台检查，以[当前进度](PROGRESS.md)及对应CI结果为准。
 
 当前位置和下一步见 [`PROGRESS.md`](./PROGRESS.md)，过去的设计与交付记录见[历史档案](docs/archive/README.md)。
 

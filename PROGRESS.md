@@ -1,9 +1,9 @@
 # 当前进度
 
-2026-12-01。这里记录当前状态；过去的交付与验证记录见[历史进度](docs/archive/progress-through-2026-11-05.md)，待办见[技术债清单](docs/follow-ups.md)。
+2026-12-02。这里记录当前状态；过去的交付与验证记录见[历史进度](docs/archive/progress-through-2026-11-05.md)，待办见[技术债清单](docs/follow-ups.md)。
 
 - Rust 确定性内核、ECL 编译器、Godot 游戏壳和 RL/Python 接口已落地；架构入口见[子系统地图](docs/architecture.md)。
-- 性能与文档整理（2026-12-01）：移除 `docs/archive/plans/` 与原始 benchmark JSON 转储，瘦身 `follow-ups.md`/`bench-baseline.md`/`rl-perf-roadmap.md`；新增 `stg-harness profile core/parallel` 零侵入相位与并行剖析工具；完成第一轮单线程内核加速（`cleanup`/`xform`/`integrate`/`collide`/`ecl::vm`/批量分配游标/外层循环去栈溢出），核心热态 `step` 提速 **1.55×–3.50×**，三段 `golden` 逐帧校验和逐位一致（`ENGINE_VER` 不变）。后续单线程待办与大规模并行优化路线见[性能路线图](docs/rl-perf-roadmap.md)。
+- 单线程 + 大规模并行性能压榨（2026-12-01/02）：完成历史文档清理与 `stg-harness profile core/parallel` 剖析工具；落地单线程 7 步内核加速 + Release `fat-LTO`/`codegen-units=1`（`dumb_8192` 80.3 → 19.3 µs，`game_m15` 7.58 → 3.06 µs，`syscall_dense` 403.6 → 148.0 µs）；落地 `VecEnv` 并行 P1–P4b（零分配派发、CSR 零拷贝直写、`World::reset_from_template` 高水位稀疏重置降 117× `w_rst`、Worker First-Touch + 本地优先微片偷工），`default` 16 核从 1.20M 提至 **5.15M env-steps/s（90.8% 效率）**、48 核双路达 **8.17M env-steps/s**；另验证 `x86-64-v3 + PGO` 发布配方可再推至 `game_m15 = 2.43 µs` / 16 核 `5.88M/s`。全部改动 `golden` 逐位一致，`ENGINE_VER = 39` 不变；明细见[性能基线](docs/bench-baseline.md)与[性能路线图](docs/rl-perf-roadmap.md)。
 - 当前 ENGINE_VER39／stg_rl 0.4.11。活动符卡血条用宽整数计算血线比值，支持完整 i32 HP。血条进入世界校验和，回放和存档沿用版本校验。
 - ENGINE_VER35：新增`offscreen_keep(n)`限时屏外保活，非阻塞、执行当帧先递减，寿命/消弹照常；每弹u16计时令World/存档增加16,384 B。xform标签/wait/goto/loop及VM每任务4096保持。core/compiler相关测试、fmt/core clippy通过，本机debug/release三段golden一致；新字段使旧checksum改变。release harness与训练wheel0.4.7已同步，Python3.12/3.11返场检查通过，三张旧卡固定观测回放与0.4.6逐字节一致，TH18二面首符完整验收通过。未做跨平台引擎对拍或原作动态验证。
 - ENGINE_VER32已新增按局 LEGACY/MODERN 圆形判定及独立擦弹开关，接入 Rust、Godot、RL/Python；默认 LEGACY/开启擦弹。规则进入快照、存档和回放，回放格式升至3；有意识差异及未覆盖的矩形体碰见[碰撞规则](docs/collision-rules.md)。

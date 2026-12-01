@@ -1,10 +1,52 @@
 # 弹变换 op 速查表（D4）
 
-> **这是什么**：弹幕作者视角的变换系统参考——op 编号、效果、参数语义一张表。
+> **这是什么**：前半供脚本作者查表层操作签名，后半供维护者查槽编码与运行规则。普通sub内建签名另见[ECL速查](ecl-lang/7-reference.md)。
 > **权威来源**（冲突时以它们为准）：`crates/stg-core/src/xform.rs` 常量（编号即契约）·
-> `docs/archive/specs/2026-07-16-d4-transform-design.md` · `stg-world-design.md` D4。
+> 表层名称与参数类型见编译器 `xform_map.rs`、`typeck/xforms.rs`；历史D4设计仅供追溯，不覆盖后续控制流和动态参数扩展。
 > **铁律**：op 编号已冻结、随金向量进回放/联机契约——增删改编号 = 过评审 + bump engine_ver
 > （CLAUDE.md 自检清单第 3 条）。
+
+## 表层操作签名
+
+以下写在 `xformdef` 内，不带普通弹任务setter的占位handle，也没有返回值。使用有单位的 `fx`／`angle`；旧全常量编码可接受裸raw值，不应作为新脚本的默认写法。类型依据当前编译器动态参数检查。
+
+| 写法 | 参数语义与效果 |
+|---|---|
+| `set_speed(speed: fx)` | 设置速率，回填速度分量 |
+| `add_speed(delta: fx)` | 增加速率，delta可负 |
+| `step_speed(target: fx, timing: int)` | 缓动到目标速率 |
+| `set_angle(angle: angle)` | 设置方向，回填速度分量 |
+| `turn(delta: angle)` | 一次相对转向 |
+| `aim_player(offset: angle)` | 从当前弹瞄最近可瞄自机再加offset；无可瞄目标时不改方向 |
+| `step_angle(target: angle, timing: int)` | 沿最短弧缓动到目标方向 |
+| `set_ang_vel(omega: angle)` | 设置每帧角增量，启用极坐标连续运动 |
+| `step_ang_vel(target: angle, timing: int)` | 按有符号角速度缓动，不走最短弧 |
+| `set_accel(accel: fx)` | 设置沿向加速度，启用极坐标连续运动 |
+| `step_accel(target: fx, timing: int)` | 缓动沿向加速度 |
+| `set_gravity(ax: fx, ay: fx)` | 设置每帧笛卡尔速度增量，启用笛卡尔连续运动 |
+| `step_vx(target: fx, timing: int)` | 缓动水平速度，保留另一分量 |
+| `step_vy(target: fx, timing: int)` | 缓动垂直速度，保留另一分量 |
+| `step_ax(target: fx, timing: int)` | 缓动水平加速度，启用笛卡尔连续运动 |
+| `step_ay(target: fx, timing: int)` | 缓动垂直加速度，启用笛卡尔连续运动 |
+| `stop_fx()` | 关闭连续运动模式；不清速度，也不取消已启动STEP |
+| `set_sprite(shape: int, color: int)` | shape为逻辑行基址，color为原色槽；只换外观，不刷新出生半径 |
+| `set_shape(shape: int)` | 换逻辑行基址，保留颜色 |
+| `set_color(color: int)` | 换颜色，保留逻辑弹型；部分设置仍可能落到无效色槽 |
+| `set_life(frames: int)` | 重设剩余寿命；更新及回收相位见下文 |
+| `offscreen_keep(frames: int)` | 重设屏外保活0–65535；0取消，N保护前N−1次更新，寿命／消弹照常 |
+| `wait(frames: int)` | 暂停序列游标0–65535帧；0同帧继续，已有效果照常推进 |
+| `wait_signal(channel: int)` | 等待信号通道0–7的当帧脉冲 |
+| `bounce_arm(walls: int, count: int)` | 墙位左/右/上/下=1/2/4/8，武装反弹次数，最多3次 |
+| `goto label;` | 同一xformdef内同帧跳转；不是函数调用 |
+| `loop(label, count);` | 循环体总执行count遍，0无限；count为非负编译期int常量 |
+
+`timing = frames + 65536 * EASE_*`；例如 `step_speed(0fx, 30 + 65536 * EASE_QUAD_OUT)`。STEP非阻塞、占两物理槽；想等完成，可接 `wait(30)`，或写 `@30 step_speed(...)`。`@N`始终表示该操作执行后的等待，不能另加在wait/goto/loop上。
+
+普通参数支持绑定、`at_spawn(expr)`、`at_effect(expr)`三个求值时点；标签及loop次数仍是静态控制信息。详细时序、缓存限制和可运行例子见[第4篇](ecl-lang/4-bullets.md#带参变换与求值时点engine_ver28)。同名操作按上下文区分：普通弹任务用 `set_speed(0, 2fx)`，xform用 `set_speed(2fx)`；普通 `aim_player()` 是角度查询，xform的 `aim_player(offset)` 是写方向。
+
+没有表层 `end()`；到序列末尾自然结束。`spawn_pattern`仍为预留，编译器拒绝使用。下面的op编号、raw值与scratch布局属于底层编码，作者不需要手工填写。
+
+当前段池2048段，每弹一段、随弹回收。2026-11-07曾在本机会话试配4096，随后用户决定排除无敌外壳下不适合训练的th18_s6_w08并撤回扩容，当前仍为ENGINE_VER35。
 
 ## 单位与编码约定
 
@@ -22,7 +64,7 @@
   详见同一篇的「`sh_task` 与 xformdef 天生错开 1 帧」节。
 - 序列 ≤16 槽；不足部分自动补零 = 天然 `END`。
 
-## op 表
+## 底层 op 表
 
 | ID | 名 | args[0] | args[1] | 槽数 | 效果 | 状态 |
 <!-- 族号制 v2：十位=族号（1x 速率 / 2x 角度 / 3x 状态 / 4x 连续 / 5x 控制 / 6x 派生 / 7x 笛卡尔族） -->
@@ -46,7 +88,7 @@
 | 44 | `STEP_ANG_VEL` | target (BAM/帧，i16 语义) | frames (低16) \| easing id (高8) | **2** | 缓动角速度，按有符号标量插值 | ✅ ENGINE_VER29 |
 | 45 | `STEP_ACCEL` | target (Fx raw/帧²) | 同上 | **2** | 缓动沿向加速度，写入时开 POLAR（清 CART） | ✅ ENGINE_VER29 |
 | 50 | `LOOP` | target_slot（合法操作／结束边界） | count | 1 | 计数跳转，同帧继续；表层`loop(label,n)` | ✅ ENGINE_VER34更新 |
-| 51 | `WAIT_SIGNAL` | ch (0..8) | — | 1 | 停驻等信号脉冲（边沿触发，"全场齐转向"） | ✅ M0-11b |
+| 51 | `WAIT_SIGNAL` | ch (0–7) | — | 1 | 停驻等信号脉冲（边沿触发，"全场齐转向"） | ✅ M0-11b |
 | 52 | `BOUNCE_ARM` | walls 掩码（低 4 位：左/右/上/下） | n (≤3) | 1 | 反弹待命（场界折返镜像） | ✅ M0-11b |
 | 53 | `WAIT` | 等待帧数（0–65535） | — | 1 | 只暂停游标；表层`wait(n)` | ✅ ENGINE_VER34 |
 | 54 | `GOTO` | target_slot（合法操作／结束边界） | — | 1 | 无条件跳转，同帧继续；表层`goto label;` | ✅ ENGINE_VER34 |
@@ -57,7 +99,7 @@
 | 72 | `STEP_AX` | target (Fx raw/帧²) | 同上 | **2** | 缓动水平加速度，保留 ay；写入时开 CART（清 POLAR） | ✅ ENGINE_VER29 |
 | 73 | `STEP_AY` | target (Fx raw/帧²) | 同上 | **2** | 缓动垂直加速度，保留 ax；写入时开 CART（清 POLAR） | ✅ ENGINE_VER29 |
 
-槽数 = `1 + ARITY[op]`；双槽 op 的第二槽是引擎 scratch（作者写 0 占位即可）。
+槽数 = `1 + ARITY[op]`；双槽 op 的第二槽是引擎 scratch；仅手工构造底层槽时写0占位，表层编译器自动补齐。
 
 曲线id使用当前 `Easing` 枚举（30条，0–29），ECL优先引用 `EASE_*` 名称。
 STEP的第二参数仍是打包值：`frames + 65536 * EASE_QUART_OUT`。
@@ -96,13 +138,12 @@ STEP的第二参数仍是打包值：`frames + 65536 * EASE_QUART_OUT`。
   + active 位），不推进插值，从下一帧起才 tick；终帧（`elapsed == frames`）写精确目标值，不吃
   插值舍入；`LOOP` 重访 STEP 视同重新发射，自动从当前值重新武装 scratch。
 - **部分设（`SET_SHAPE`/`SET_COLOR`）的 stride 为什么住 `args[1]`**：两个 op 要把 `sprite`
-  拆回 `(形, 色)` 只改一维，但相位 4（`run_transforms`）拿不到 `WorldTables`——世界层不
-  认识"颜色"这回事（P1：world 无知）。做法是编译器在 codegen 时把绑定表的 `color_stride`
-  一并写进槽的 `args[1]`，引擎侧只对两个裸整数做取模/整除拆分，零新增穿线；坏 stride
+  拆回 `(形, 色)` 只改一维，旧静态槽ABI由编译器把绑定表的 `color_stride`
+  一并写进槽的 `args[1]`，引擎侧按此值拆分逻辑外观；动态路径也会接收WorldTables校验参数，见文末。坏 stride
   （`<=0`，只有手工构造的镜像才会出现，编译器自己不产出）按 P4-b 计 `contract_viol` 后
   no-op，算术上用 `wrapping_add` 防近 `i32::MAX` 溢出 panic。
 
-## 示例（金向量实况，`stg-harness/src/main.rs`）
+## 底层槽示例
 
 **无限之字加速弹**（槽 0/1 只执行一次，LOOP 只圈 2..4）：
 
@@ -136,7 +177,7 @@ STEP的第二参数仍是打包值：`frames + 65536 * EASE_QUART_OUT`。
 - **世界侧（现在）**：`WorldBody::create_bullet_with_xform(init, &[XformSlot]) -> BulletHandle`。
 - **批量（M0-14）**：`WorldBody::create_bullets_batch(init, &[XformSlot], n_angle, angle0,
   angle_step, n_speed, speed0, speed_step) -> u16`——N×K 网格发射器（环/列/多重环）；xform
-  非空时**每颗自有段拷贝，一次吃 N×K 个段**（段池 2048：60-way 三重环带变换 = 180 段），
+  非空时**每颗自有段拷贝，一次吃 N×K 个段**（段池2048：60-way 三重环带变换 = 180 段），
   段满按尽力而为降级计 `pool_full[XFORM]`。
 - **ECL 侧（M1）**：丙方案 locals 区间引用——每槽 3 字，`word0 = (wait << 16) | (op << 8)`、
   `word1/2 = args`；16 槽 = 48 字 ≤ Task.locals[64]。

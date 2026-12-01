@@ -27,7 +27,7 @@
 
 | 字段 | 含义 | 谁写 | 壳怎么用 |
 |---|---|---|---|
-| `visual` | 不透明的格号 / id（弹 `sprite` = 图集格号，敌 `sprite` = 脚本原样传入） | 脚本 / 表 | 选图集、选节点纹理 |
+| `visual` | 不透明的逻辑标识（弹 `sprite` = appearance，渲染查表取得图集格号；敌 `sprite` = 脚本原样传入） | 脚本 / 表 | 选图集、选节点纹理 |
 | `phase` | **语义**状态（敌 `anm_state`、背景 `bg_phase`、自机 `life_state`） | 脚本，或核的语义逻辑 | 选 label / 动画段 |
 | `phase_frame` | 写 `phase` 那一刻的帧号（敌 `anm_state_frame`、背景 `bg_phase_frame`） | 与 `phase` 同一笔写 | `age = frame − phase_frame` 选帧、算曲线 |
 
@@ -137,7 +137,7 @@
 | lasers  | **无图集**（程序化截面，§3.10） | — | — | 池 `sprite` = 颜色号 0..15 |
 | （木偶）enemies | assets/enemies.png | 64×64 | 4×1 | spawn_enemy sprite 参（A5 起脚本自给）——**不是 MultiMesh 层**，Sprite2D `hframes=4` 选格，见 §3.7 |
 
-sprite 号 = 格号（行优先）；越界号 mod 回卷。QuadMesh 尺寸 = cell 尺寸（1px=1unit）。
+渲染实例中的sprite为查表后的物理格号（行优先），不要把弹池逻辑appearance直接当格号；物理格越界时渲染侧mod回卷。QuadMesh 尺寸 = cell 尺寸（1px=1unit）。
 自机 assets/player.png（32×32 单图）/判定点 assets/hitbox.png（16×16）。
 换真美术：只换 PNG（同网格），契约与代码零改动；要变网格，改本表 + playfield.gd 常量即可。
 
@@ -150,7 +150,7 @@ sprite 号 = 格号（行优先）；越界号 mod 回卷。QuadMesh 尺寸 = ce
 需要本机装有真 Godot 二进制才能跑（`--headless --path godot --script res://tools/gen_atlas.gd`；
 不是 GPU 问题，纯粹是 CI 镜像不装 Godot 可执行文件），CI 不可跑，只能本机手工核对。
 
-**bullets 层的二维布局（ENGINE_VER31）**：逻辑appearance=`弹型 × color_stride + 颜色`，
+**bullets 层的二维布局（ENGINE_VER31）**：逻辑appearance=`行基址 + 颜色`，其中行基址=`弹型行序号 × color_stride`（ECL的shape参数传行基址），
 表索引=池`sprite`值；实际图集格由`appearances[id].sprite`映射，多个逻辑弹型可共用贴图。
 `color_stride`是WorldTables数据，内建16，不再等价于所有mod的物理图集列数。
 旧192项保持identity，新TH06/TH18项追加。稀疏型仍占完整逻辑行，缺色槽`valid=false`，创建拒绝；

@@ -346,7 +346,7 @@ debug，因为画面上弹都在。给多颗弹挂任务前先算一下 `n_angle
 会顶到 256。弹的自主行为能用 `sh_xform`（xformdef，零任务槽）表达的就别用 `sh_task`。
 
 **④ `sh_xform` 吃的是 xform 段池，账和 `batch` 一模一样。** 配了它以后每颗弹都要一份自己的
-段拷贝，于是 `sh_xform` + `sh_count(0, 28, 5)` = 一句 `sh_fire` 吃 140 个段，段池共 2048。
+段拷贝，于是 `sh_xform` + `sh_count(0, 28, 5)` = 一句 `sh_fire` 吃 140 个段，段池共2048。
 多波同时在场时按 `n_angle × n_speed × 同时在场的波数` 估段，和估任务槽是同一笔账，只是分母
 换成 2048。
 
@@ -378,7 +378,7 @@ debug，因为画面上弹都在。给多颗弹挂任务前先算一下 `n_angle
   不是设错的那一行。
 - **弹池满**：从满的那一颗起停止本次开火的剩余部分（同 `batch` 的短路），已发的留着。
 - **xform 段池满**（只在配了 `sh_xform` 时可能）：和弹池满同样短路，已发的留着，不 Fault。
-  这是另一个池、另一个计数器（`pool_full[XFORM]`），别和弹池满混作一谈：段池只有 2048 个，
+  这是另一个池、另一个计数器（`pool_full[XFORM]`），别和弹池满混作一谈：段池当前为2048 个，
   而配了 `sh_xform` 的一句 `sh_fire` 一次就吃掉 `n_angle × n_speed` 个（账见坑④）。
 
 ## 弹 setter 族——弹在自己的任务里改自己
@@ -410,8 +410,7 @@ sub main() {
 }
 ```
 
-- op 名 = [`xform-ops.md`](../xform-ops.md) 小写助记（`turn`/`set_speed`/`set_ang_vel`/
-  `step_speed`…）；`@N` 前缀 = **该槽自己的 wait**，即"这条 op 先执行，再等 N 帧才轮到
+- 表层操作签名和参数类型查[xform作者速查](../xform-ops.md#表层操作签名)；`@N` 前缀 = **该槽自己的 wait**，即"这条 op 先执行，再等 N 帧才轮到
   下一条"（细节见下面「`@N` 是后置延迟」）；参数支持常量、按值形参和动态表达式，见文末「带参变换与求值时点」。
 - **所有 STEP 操作物理占 2 槽。** scratch 由编译器自动补，作者按 1 条
   写；物理槽总数 ≤16。标签不占槽，跳转目标由编译器处理；尾部零填充天然 END。
@@ -549,8 +548,7 @@ sub main() {
 
 ### 部分设三兄弟：`set_sprite` / `set_shape` / `set_color`
 
-外观值 = `形 × color_stride + 色`（identity：表索引 ≡ 图集格号 ≡ 池 `sprite` 值，见
-[`render-contract.md`](../render-contract.md) §3）。三个 xform op 都改弹当前的外观值，区别
+逻辑appearance = `shape行基址 + color`；传给API的shape已经是行基址，无需再乘stride。池的 `sprite` 保存逻辑appearance，实际图集格号由 `WorldTables::bullet_sprite` 映射，只有旧192项保持identity。完整词表与有效色槽见[弹型目录](../bullet-catalog.md)。三个 xform op 都改弹当前的外观值，区别
 在改哪一维：`set_sprite(形, 色)` 是全设，两维一起换（`fire`/`batch` 内部折叠出的 op 就是
 它）；`set_shape(形)` 只换形状，保住当前色位；`set_color(色)` 只换颜色，保住当前形位。
 
@@ -594,8 +592,7 @@ sub main() {
 
 曾提议一条"跨形状安全"判据（`set_color(c)` 要求 `c` 在图集里所有弹型上都有图）被人类裁定
 否决：图集里只要存在一两个稀疏弹型（某行缺几个色），这条判据就会把那几号色在所有弹型上一起
-禁掉，代价远大于收益。（当前内建图集 12 行全满 16 色、没有空格，但这条裁定是针对机制的，
-不随某一版美术变化。）
+禁掉，代价远大于收益。当前目录包含稀疏色槽；有效色按各弹型查表，这条裁定不因扩充图集而改变。
 
 </details>
 

@@ -30,8 +30,7 @@
 脚本之间的持久引用（`spawn` 目标、`fire` 的 task 参数、`spell_begin` 的 pattern）一律使用
 sub 名称：编译器在编译期解析名称并编码为 canonical `SubId`。两条推论：
 
-- 这些位置**只收标识符或字面量 `none`**，不是求值表达式——`fire(..., xf_or_none_expr(), ...)`
-  这种"算出来的引用"通不过。
+- 引用目标在编译期确定，不支持从运行时值选择程序。`spawn f(args)`可传按值实参；`spawn_enemy`的task位可写`name(args)`，`fire`/`sh_task`的弹任务目前仍只收无参async名或`none`。xform的xf位另支持`NAME(args)`模板绑定，见第4篇；这不等于调用一个返回引用的普通函数。
 - **不存在的 sub 名称在编译期即报错**，不存在运行期"名字未找到"的分支。
 
 <details><summary>named entry / CallOnly / main 的 singleton 保护（引擎宿主侧接口）</summary>

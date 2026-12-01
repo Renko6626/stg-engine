@@ -12,22 +12,21 @@
 - **道中卡每帧脚本轮询（内容 + 新内建）**：道中卡每帧用 ECL 轮询出界与手动积分速度仍推高指令数，需结合具体卡池评估「进场后出界即删」标志等原生能力。
 - **`enemy_cart_256` 笛卡尔极坐标回填**：满编 256 敌约 20.6 µs（每敌 `isqrt` + 16 轮 CORDIC `atan2`），真实场景极少满编，低优先级。
 
-## 二、大规模并行效率待办（下一阶段主攻）
+## 二、大规模并行效率与构建后续待办（P1–P4b 已落地）
 
-- **消除 `VecEnv` 每步堆分配与 CSR 二次搬运**（`crates/stg-rl/src/vec_env.rs`）：
-  - 去掉每步构造的 `Vec<Work>`（`prep` 31–72 µs）与 `compact` 里的 4 个切片 `Vec`（`splt` 16–40 µs）。
-  - 合并两次 `pool.install`；`total_items == 0` 跳过道具并行循环；低总量场景直接串行拷贝，解决 `default` 16 核 `scat` 反涨至 154.5 µs 的问题。
-  - 评估两趟直写 CSR（先计数+前缀和，再并行直接编码进目标缓冲），消除 `dense 9` 上 18.5%（627 µs）的 31 MiB 二次搬运与每 slot 暂存区。
-- **高频 `reset` 的 1.28 MiB `copy_into` 带宽墙**：`default` 16 核下 `w_rst` 暴涨 4.1×（0.56 → 2.28 µs），将 `VecEnv` 效率拉低至 41.7%（纯核心为 92.1%）。需评估按脏池/高水位增量复位（保证与全量 `copy_into` + `reseed` 逐位等价）或稀疏清零。
-- **跨 NUMA Worker First-Touch 初始化**：`VecEnv::new` 在主线程集中分配全部 `Slot`（2048 env ≈ 2.57 GiB），跨双路时 32 核效率从 57.3% 跌至 33.2%；需在专属线程池内并行构造各 `Slot` 并在跨路场景配合亲和策略。
-- **标量输出缓冲 False Sharing**：`done`/`frame`/`phase`/`*_count` 按 4 B 紧邻排列，16+ 线程并发写相邻 env 易引发缓存行乒乓（可按连续块分片写缓解）。
-- **RL 专用紧凑观测缓冲（跨三仓，需先出 spec）**：训练侧仅消费 `player`、`bullets(x,y,vx,vy,r)`、`enemies(x,y,hit_w,boss,vx,vy)` 与激光几何，跳过 Tier 0 字节布局与未消费派生字段（`speed`/`angle`/`items`）可同步压低 Rust 编码与 GPU H2D/解码成本。
+- **多进程 NUMA 分片部署（突破 `dense` 单路写带宽上限）**：`dense 9` 2048 env 每步需写出 62.5 MiB 到调用方单节点 `buf.bullets`，单进程 32–48 核已撞单路内存控制器 RFO 写带宽墙（~45 GB/s）。双路满载训练应按 NUMA 节点起 2 个独立进程（`numactl --cpunodebind=0 --membind=0` / `1`），让输出张量与 `World` 各自本地化。
+- **RL 专用紧凑观测缓冲（跨三仓，需先出 spec）**：训练侧仅消费 `player`、`bullets(x,y,vx,vy,r)`、`enemies(x,y,hit_w,boss,vx,vy)` 与激光几何，跳过 Tier 0 字节布局与未消费派生字段（`speed`/`angle`/`items`）可同步压低 Rust 编码、内存写带宽与 GPU H2D 成本。
+- **激光碰撞 / 编码 AABB 预筛与方向缓存**（借鉴 Taisei）：在 `collide_lasers_player` 与 `write_lasers` 的 `seg_box_dist_sq` 前加粗包围盒排除或缓存 `(cos, sin)`，优化激光密集卡（64 条级）。
+- **声明式广义运动参数 / 轻量阻尼**（中长期，需 bump `ENGINE_VER`）：参考 Taisei `MoveParams`，若高频非直线弹仅做简单阻尼/渐近变速，内建轻量运动参数可减少 `XformSegPool`（401 KB，上限 2048）压力。
+- **`stg-py` 生产训练 wheel 的 `x86-64-v3 + PGO` 发布配方**：
+  - 本机已验证 `RUSTFLAGS="-C target-cpu=x86-64-v3"` + `fat-LTO` + LLVM 21 PGO（`rustup component add llvm-tools`，混合采集 `profile core` + `VecEnv default/dense`）可把单核实战卡再压 11%（`game_m15 = 2.43 µs`，`dense_9 = 3.97 µs`）、16 核 `default` 推到 **5.88M env-steps/s（90.9% 效率）**，且 `golden` 逐位不变。不硬编码进全局 `.cargo/config.toml` 以保留跨平台/WASM 兼容，按需在发布 wheel 脚本中启用。
 
 ## 三、已验证的运维约束与死胡同（避免重复踩坑）
 
-- **单插槽运行**：跨双路 NUMA 节点跑大规模 `VecEnv` 会显著拉低每核效率；实测时应明确区分单插槽（`taskset` 钉在同一 NUMA node）与跨插槽扩展曲线。
+- **避免盲目 `target-cpu=native`（AVX-512 降频）**：Xeon Ice Lake 上 512-bit 指令虽把纯向量 `dumb_8192` 压到 8.85 µs，但会触发核心降频拖慢实战/VM 卡 25–40%；通用生产统一用 `x86-64-v3`（256-bit AVX2 + BMI2 + 硬件 `popcnt`）。
+- **单插槽 vs 跨插槽**：单插槽（`taskset` 钉在同一 NUMA node）可轻松跑出 ~91% 并行效率；跨插槽大批量运行靠 `VecEnv::new` Worker First-Touch + `run_local_first` 已消除 48 核崩塌（`default` 48T 达 8.17M/s），但超密弹输出张量仍受单节点分配限制。
 - **线程数不超过物理核 / cgroup 配额**：超配 rayon 线程会导致自旋/上下文切换反降吞吐。
 - **已测无收益 / 反退化**：
   - `run_tasks` 中仅就地读 `wait` 而仍对活跃任务做 448 B 拷贝对满活 `ecl_tasks_256` 无收益（需彻底消除活跃任务拷贝）。
   - `cleanup` 中用 `mask |= (cand as u64) << k` 变长移位打包会直接破坏 LLVM 自动向量化（退化 ~4×），须改用 `[u8; 64]` 字节数组 + 8 字节打包检测。
-  - 仅开启 fat LTO + `codegen-units=1` + `target-cpu=native` 在旧标量循环上收益在噪声内（后续可结合新向量化循环重新评估 `target-cpu`）。
+  - 纯刚性静态分片（无偷工的 `pool.broadcast`）在共享宿主机核心被抢占时会出现木桶长尾；保留 `run_local_first` 每桶 4 微片邻近偷工即可兼顾 NUMA 本地性与抗抢占。

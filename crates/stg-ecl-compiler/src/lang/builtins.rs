@@ -346,7 +346,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Fx)],
         ret: None,
-        doc: "敌自身体碰半径(撞自机那一圈,生成默认 12);钳 [0,1024]+计数;self 非 ENEMY → Fault。ZUN setHitbox(w,h) 的 w 是直径还是半径待验",
+        doc: "敌自身体碰半径(撞自机那一圈,生成默认 12);钳 [0,1024]+计数;self 非 ENEMY → Fault；原作框参数的换算按具体作品规则处理",
         param_names: &["r"],
     },
     Builtin {
@@ -1046,7 +1046,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Int), Val(Fx)],
         ret: None,
-        doc: "激光近端留空 s(原作第 4 关 =64):start=s,start>end 时 end 抬到 start;世界层钳 [0,LASER_LEN_MAX]",
+        doc: "激光近端留空 s:start=s,start>end 时 end 抬到 start;世界层钳 [0,LASER_LEN_MAX]",
         param_names: &["lz", "s"],
     },
     Builtin {
@@ -1064,7 +1064,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Int), Val(Angle)],
         ret: None,
-        doc: "激光一次性转 a(回绕加,只作用当帧;原作 88)",
+        doc: "激光一次性转 a(回绕加,只作用当帧)",
         param_names: &["lz", "a"],
     },
     Builtin {
@@ -1073,7 +1073,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Int), Val(Angle)],
         ret: None,
-        doc: "激光指向自机 0 再加偏移 off(原作 89);自机狙写 lz_aim(lz, 0deg),相对自机角写 laser(..., aim_player() + a, ...)",
+        doc: "从激光原点指向自机 0 再加偏移 off;aim_player() 从 owner 瞄最近可瞄自机，两者基点和选目标规则不同",
         param_names: &["lz", "off"],
     },
     Builtin {
@@ -1100,7 +1100,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Int)],
         ret: None,
-        doc: "取消激光:未收缩则切到收缩态(原作 92);ECL 在相位 2 取消,当帧相位 5 即回收(含 fade=0);被清弹 field(相位 7)取消的 fade=0 激光下一帧相位 5 回收",
+        doc: "取消激光:未收缩则切到无判定收缩态并清零timer，已收缩则不重置;fade>0时继续收缩至计时到期(其他回收条件仍可提前回收);fade=0时，ECL相位2取消于当帧相位5回收，field相位7取消于下一次相位5回收",
         param_names: &["lz"],
     },
     Builtin {
@@ -1109,7 +1109,7 @@ const BUILTINS: &[Builtin] = &[
         is_op: false,
         params: &[Val(Int)],
         ret: Some(Int),
-        doc: "激光句柄是否仍指向当初那条激光,返 1/0(槽被复用后旧句柄返 0;只读不计数;原作 91)",
+        doc: "激光句柄是否仍指向当初那条激光,返 1/0(槽被复用后旧句柄返 0;只读不计数)",
         param_names: &["lz"],
     },
     Builtin {

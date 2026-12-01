@@ -6,31 +6,33 @@
 
 ## 先把验证环搭起来
 
-写一行验证一行，比写完一屏再调快得多：
+完成一个可编译片段后，用预构建的harness检查；定位到错误再修改，不必逐行反复检查。下面的`<harness>`替换为任务提供的路径，或引擎仓库的`target/release/stg-harness`：
 
 ```
-cargo run -p stg-harness -- check my.ecl
+<harness> check my.ecl
 ```
 
 通过打印 `OK`、退出码 0；不通过逐条打 `文件:行:列: 说明` + 源行 + `^` 定位。
 
+批量转写worker沿用任务规定的检查次数与交付范围；工具由准备者提供，不自行构建引擎。引擎开发者才在仓库中使用 `cargo run -p stg-harness -- …` 或重建二进制。
+
 编过了不等于跑对了。**真跑一遍**看它到底干了什么：
 
 ```
-cargo run -p stg-harness -- run my.ecl --frames 600
+<harness> run my.ecl --frames 600
 ```
 
 打的是逐段采样的**弹数/敌数/活任务数**、全程峰值、末帧，外加诊断计数。⚠️ 脚本被引擎杀掉
 （死循环烧穿指令预算、坏参数）时 `run` 会**打出 fault 并退非零码**——这是唯一能看见它的地方，
-别的路径一律静默。要验一圈弹到底均没均分，加 `--at F` 打第 F 帧每颗弹的角度（BAM 原值 + 度数）
+其他宿主的显示与退出策略由其各自实现。要验一圈弹到底均没均分，加 `--at F` 打第 F 帧每颗弹的角度（BAM 原值 + 度数）
 与速度：
 
 ```
-cargo run -p stg-harness -- run my.ecl --frames 300 --at 60
+<harness> run my.ecl --frames 300 --at 60
 ```
 
 还有 `--seed S`（换随机种子）、`--rank R`（难度 `0..=4`，默认 2）。想边玩边看就
-`cargo run -p stg-harness -- serve --ecl my.ecl`，浏览器开 <http://localhost:8611>，
+`<harness> serve --ecl my.ecl`，浏览器开 <http://localhost:8611>，
 改完脚本刷新页面即重载。
 
 想在真 Godot 里看，就去替换 `godot/ecl/game/` 里的关卡脚本（那个目录**整取**、按文件名排序
@@ -65,7 +67,7 @@ _ = fire(...);                                  // 弃值绑定
 
 没有 `struct`/`enum`/泛型/trait，**sub 无返回值**，**禁递归**（直接间接都是编译错误），
 局部变量的槽由编译器静态分配。所以"写个辅助函数返回一个角度"这种 C 习惯在这里行不通，
-要传值只能走 `globals` 槽（[6 · 符卡与整局编排](6-spell-and-stage.md)）。
+传入值用sub实参；需要共享结果时，同敌任务可用[敌共享槽](3-enemy.md#同一敌人的任务共享变量)，跨敌状态才按需要用 `globals`。简单计算也可放在调用者中完成。
 
 ### ③ `async sub` 是协程，`wait` 是让出
 
