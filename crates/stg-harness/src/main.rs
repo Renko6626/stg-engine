@@ -21,6 +21,7 @@ use std::process::ExitCode;
 mod bench;
 mod eclmeta;
 mod golden;
+mod profile;
 mod replay;
 mod rlbench;
 mod run;
@@ -35,6 +36,7 @@ fn main() -> ExitCode {
     match args.get(1).map(String::as_str) {
         Some("golden") => golden::cmd_golden(&args[2..]),
         Some("bench") => bench::cmd_bench(&args[2..]),
+        Some("profile") => profile::cmd_profile(&args[2..]),
         Some("bake-tables") => cmd_bake_tables(),
         Some("verify-tables") => cmd_verify_tables(),
         Some("serve") => viewer::cmd_serve(&args[2..]),
@@ -47,7 +49,7 @@ fn main() -> ExitCode {
         Some("gen-ecl-meta") => eclmeta::cmd_gen(),
         _ => {
             eprintln!(
-                "usage: stg-harness <golden [--out FILE] | bench [--xform-expr] [--frames N] | bake-tables | verify-tables | serve [--port 8611] [--seed 1] [--ecl PATH] [--rank R] | dump --out FILE [--frames N] [--seed S] [--ecl PATH] | storm [--frames N] [--saves K] [--seed S] | check <file.ecl|目录> | run <file.ecl|目录> [--frames N] [--seed S] [--rank R] [--at F] | replay <log.stgr> --ecl <file.ecl|目录> [--every N] | rl-bench [--envs N] [--steps S] [--threads T (夹到 min(T,envs))] [--warmup W] [--cap C] [--workload default|dense] [--mark M] [--rank R] [--density K(每帧发弹数,dense)] [--profile] | gen-ecl-meta>"
+                "usage: stg-harness <golden [--out FILE] | bench [--xform-expr] [--frames N] | profile <core|parallel> ... | bake-tables | verify-tables | serve [--port 8611] [--seed 1] [--ecl PATH] [--rank R] | dump --out FILE [--frames N] [--seed S] [--ecl PATH] | storm [--frames N] [--saves K] [--seed S] | check <file.ecl|目录> | run <file.ecl|目录> [--frames N] [--seed S] [--rank R] [--at F] | replay <log.stgr> --ecl <file.ecl|目录> [--every N] | rl-bench [--envs N] [--steps S] [--threads T (夹到 min(T,envs))] [--warmup W] [--cap C] [--workload default|dense] [--mark M] [--rank R] [--density K(每帧发弹数,dense)] [--profile] | gen-ecl-meta>"
             );
             ExitCode::FAILURE
         }

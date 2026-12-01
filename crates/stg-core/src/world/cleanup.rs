@@ -11,6 +11,25 @@ use super::WorldBody;
 use crate::enemy::ENEMY_DYING;
 use crate::math::Fx;
 
+const OOB_X_MIN: i32 = (-super::FIELD_HALF_W - super::OOB_MARGIN) << 16;
+const OOB_X_SPAN: u32 = (((super::FIELD_HALF_W + super::OOB_MARGIN)
+    - (-super::FIELD_HALF_W - super::OOB_MARGIN)
+    + 1) as u32)
+    << 16;
+const OOB_Y_MIN: i32 = (-super::OOB_MARGIN) << 16;
+const OOB_Y_SPAN: u32 =
+    (((super::FIELD_HEIGHT + super::OOB_MARGIN) - (-super::OOB_MARGIN) + 1) as u32) << 16;
+
+const ENEMY_OOB_X_MIN: i32 = (-super::FIELD_HALF_W - super::ENEMY_OOB_MARGIN) << 16;
+const ENEMY_OOB_X_SPAN: u32 = (((super::FIELD_HALF_W + super::ENEMY_OOB_MARGIN)
+    - (-super::FIELD_HALF_W - super::ENEMY_OOB_MARGIN)
+    + 1) as u32)
+    << 16;
+const ENEMY_OOB_Y_MIN: i32 = (-super::ENEMY_OOB_MARGIN) << 16;
+const ENEMY_OOB_Y_SPAN: u32 =
+    (((super::FIELD_HEIGHT + super::ENEMY_OOB_MARGIN) - (-super::ENEMY_OOB_MARGIN) + 1) as u32)
+        << 16;
+
 impl WorldBody {
     /// 冻结分支（玩法刀）：只收带 `BULLET_CLEARED` 的弹，场内写 `VANISH_CLEARED`，
     /// 释放 xform 段。寿命/越界/自机弹/敌/道具/作用区一律留到解冻。
@@ -63,35 +82,61 @@ impl WorldBody {
         }
         let nw = self.bullets.alive.len();
         for w in 0..nw {
-            let mut bits = self.bullets.alive[w];
-            while bits != 0 {
-                let i = w * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let life_out = self.bullets.life[i] != 0xFFFF && self.bullets.life[i] == 0;
-                let cleared = self.bullets.flags[i] & crate::bullets::BULLET_CLEARED != 0;
-                let oob = Self::out_of_bounds(self.bullets.x[i], self.bullets.y[i]);
-                let dead = life_out || cleared || (oob && self.bullets.offscreen_keep_left[i] == 0);
-                if dead {
-                    // `vanished`（表现契约 v2 §3.4）：只记场内的两种死因，越界不记（屏外没有
-                    // 淡出可画）。同时越界又寿尽/被清的弹按越界处置——它已经在屏外。
-                    // 清除优先于寿尽：被 bomb 消掉的那一帧恰好寿尽，表现层要的是"被消"。
-                    if !oob {
-                        let reason = if cleared {
-                            crate::events::VANISH_CLEARED
-                        } else {
-                            crate::events::VANISH_LIFE
-                        };
-                        self.push_vanished(
-                            self.bullets.x[i],
-                            self.bullets.y[i],
-                            self.bullets.sprite[i],
-                            reason,
-                        );
+            let bits = self.bullets.alive[w];
+            if bits == 0 {
+                continue;
+            }
+            if bits.count_ones() >= 16 {
+                let base = w * 64;
+                let life = &self.bullets.life[base..base + 64];
+                let flags = &self.bullets.flags[base..base + 64];
+                let xs = &self.bullets.x[base..base + 64];
+                let ys = &self.bullets.y[base..base + 64];
+                let mut cand = [0u8; 64];
+                let mut any = 0u8;
+                for k in 0..64 {
+                    let c = ((life[k] == 0)
+                        | ((flags[k] & crate::bullets::BULLET_CLEARED) != 0)
+                        | ((xs[k].raw().wrapping_sub(OOB_X_MIN) as u32) >= OOB_X_SPAN)
+                        | ((ys[k].raw().wrapping_sub(OOB_Y_MIN) as u32) >= OOB_Y_SPAN))
+                        as u8;
+                    cand[k] = c;
+                    any |= c;
+                }
+                if any == 0 {
+                    continue;
+                }
+                for chunk in 0..8 {
+                    let off = chunk * 8;
+                    let packed = u64::from_ne_bytes([
+                        cand[off],
+                        cand[off + 1],
+                        cand[off + 2],
+                        cand[off + 3],
+                        cand[off + 4],
+                        cand[off + 5],
+                        cand[off + 6],
+                        cand[off + 7],
+                    ]);
+                    if packed == 0 {
+                        continue;
                     }
-                    if self.bullets.transform_head[i] != crate::xform::XFORM_NONE {
-                        self.xforms.free(self.bullets.transform_head[i]);
+                    let mut sub = ((bits >> off) & 0xFF) as u32;
+                    while sub != 0 {
+                        let bit = sub.trailing_zeros() as usize;
+                        sub &= sub - 1;
+                        let k = off + bit;
+                        if cand[k] != 0 {
+                            self.cleanup_bullet_if_dead(base + k);
+                        }
                     }
-                    self.bullets.free_index(i);
+                }
+            } else {
+                let mut rem = bits;
+                while rem != 0 {
+                    let i = w * 64 + rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    self.cleanup_bullet_if_dead(i);
                 }
             }
         }
@@ -151,24 +196,48 @@ impl WorldBody {
         }
     }
 
-    /// 越界判定（含边距）。
-    fn out_of_bounds(x: Fx, y: Fx) -> bool {
-        let xi = x.to_int_floor();
-        let yi = y.to_int_floor();
-        !(-super::FIELD_HALF_W - super::OOB_MARGIN..=super::FIELD_HALF_W + super::OOB_MARGIN)
-            .contains(&xi)
-            || !(-super::OOB_MARGIN..=super::FIELD_HEIGHT + super::OOB_MARGIN).contains(&yi)
+    #[inline(never)]
+    fn cleanup_bullet_if_dead(&mut self, i: usize) {
+        let life_out = self.bullets.life[i] == 0;
+        let cleared = self.bullets.flags[i] & crate::bullets::BULLET_CLEARED != 0;
+        let oob = Self::out_of_bounds(self.bullets.x[i], self.bullets.y[i]);
+        let dead = life_out || cleared || (oob && self.bullets.offscreen_keep_left[i] == 0);
+        if dead {
+            // `vanished`（表现契约 v2 §3.4）：只记场内的两种死因，越界不记（屏外没有
+            // 淡出可画）。同时越界又寿尽/被清的弹按越界处置——它已经在屏外。
+            // 清除优先于寿尽：被 bomb 消掉的那一帧恰好寿尽，表现层要的是"被消"。
+            if !oob {
+                let reason = if cleared {
+                    crate::events::VANISH_CLEARED
+                } else {
+                    crate::events::VANISH_LIFE
+                };
+                self.push_vanished(
+                    self.bullets.x[i],
+                    self.bullets.y[i],
+                    self.bullets.sprite[i],
+                    reason,
+                );
+            }
+            if self.bullets.transform_head[i] != crate::xform::XFORM_NONE {
+                self.xforms.free(self.bullets.transform_head[i]);
+            }
+            self.bullets.free_index(i);
+        }
     }
 
-    /// 敌人专用越界判定（大边界兜底；主导回收靠纪律，见 `ENEMY_OOB_MARGIN` 文档）。
+    /// 越界判定（含边距；与 `to_int_floor()` 闭区间判定在全 `i32` 域逐位等价）。
+    #[inline(always)]
+    fn out_of_bounds(x: Fx, y: Fx) -> bool {
+        (x.raw().wrapping_sub(OOB_X_MIN) as u32) >= OOB_X_SPAN
+            || (y.raw().wrapping_sub(OOB_Y_MIN) as u32) >= OOB_Y_SPAN
+    }
+
+    /// 敌人专用越界判定（大边界兜底；与 `to_int_floor()` 闭区间判定在全 `i32` 域逐位等价）。
+    #[inline(always)]
     fn out_of_bounds_enemy(x: Fx, y: Fx) -> bool {
-        let xi = x.to_int_floor();
-        let yi = y.to_int_floor();
-        !(-super::FIELD_HALF_W - super::ENEMY_OOB_MARGIN
-            ..=super::FIELD_HALF_W + super::ENEMY_OOB_MARGIN)
-            .contains(&xi)
-            || !(-super::ENEMY_OOB_MARGIN..=super::FIELD_HEIGHT + super::ENEMY_OOB_MARGIN)
-                .contains(&yi)
+        (x.raw().wrapping_sub(ENEMY_OOB_X_MIN) as u32) >= ENEMY_OOB_X_SPAN
+            || (y.raw().wrapping_sub(ENEMY_OOB_Y_MIN) as u32) >= ENEMY_OOB_Y_SPAN
     }
 }
 

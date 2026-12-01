@@ -17,17 +17,15 @@ use crate::math::{Angle, Fx};
 /// `SIN_QUARTER[i] = round_ties_even(sin(i·(π/2)/16384)·65536)`，i ∈ 0..=16384。
 pub(crate) static SIN_QUARTER: [i32; 16385] = decode_i32(include_bytes!("tables/sin_quarter.bin"));
 
-/// 正弦：入 `Angle`（BAM）出 `Fx`（Q16.16）。
+/// 正弦：入 `Angle`（BAM）出 `Fx`（Q16.16）。纯无分支对称重建，避免随机角度象限分支误预测。
 #[inline]
 pub fn sin(a: Angle) -> Fx {
-    let a = a.raw();
-    let idx = (a & 0x3FFF) as usize;
-    let v = match a >> 14 {
-        0 => SIN_QUARTER[idx],
-        1 => SIN_QUARTER[16384 - idx],
-        2 => -SIN_QUARTER[idx],
-        _ => -SIN_QUARTER[16384 - idx],
-    };
+    let raw = a.raw();
+    let q = raw >> 14;
+    let idx = (raw & 0x3FFF) as usize;
+    let tbl_idx = if (q & 1) == 0 { idx } else { 16384 - idx };
+    let mag = SIN_QUARTER[tbl_idx];
+    let v = if (q & 2) != 0 { -mag } else { mag };
     Fx::from_raw(v)
 }
 
@@ -37,10 +35,24 @@ pub fn cos(a: Angle) -> Fx {
     sin(a.add(Angle::QUARTER))
 }
 
-/// 同时求 `(sin, cos)`。
+/// 同时求 `(sin, cos)`：共享 `idx` 与 `16384 - idx` 两次并行查表，无分支选象限与符号。
 #[inline]
 pub fn sincos(a: Angle) -> (Fx, Fx) {
-    (sin(a), cos(a))
+    let raw = a.raw();
+    let q = raw >> 14;
+    let idx = (raw & 0x3FFF) as usize;
+    let v0 = SIN_QUARTER[idx];
+    let v1 = SIN_QUARTER[16384 - idx];
+    let flip = (q & 1) != 0;
+    let s_mag = if flip { v1 } else { v0 };
+    let c_mag = if flip { v0 } else { v1 };
+    let s = if (q & 2) != 0 { -s_mag } else { s_mag };
+    let c = if (q.wrapping_add(1) & 2) != 0 {
+        -c_mag
+    } else {
+        c_mag
+    };
+    (Fx::from_raw(s), Fx::from_raw(c))
 }
 
 #[cfg(test)]
@@ -77,6 +89,32 @@ mod tests {
             let sum = s * s + c * c;
             let diff = (sum.raw() - Fx::ONE.raw()).abs();
             assert!(diff <= 8, "a={a} sin²+cos²={} diff={diff}", sum.raw());
+        }
+    }
+
+    #[test]
+    fn branchless_sin_and_sincos_exact_all_u16() {
+        let ref_sin = |raw: u16| -> i32 {
+            let idx = (raw & 0x3FFF) as usize;
+            match raw >> 14 {
+                0 => SIN_QUARTER[idx],
+                1 => SIN_QUARTER[16384 - idx],
+                2 => -SIN_QUARTER[idx],
+                _ => -SIN_QUARTER[16384 - idx],
+            }
+        };
+        for raw in 0..=u16::MAX {
+            let a = Angle(raw);
+            let want_s = ref_sin(raw);
+            let want_c = ref_sin(raw.wrapping_add(16384));
+            assert_eq!(sin(a).raw(), want_s, "sin mismatch at {raw}");
+            assert_eq!(cos(a).raw(), want_c, "cos mismatch at {raw}");
+            let (s, c) = sincos(a);
+            assert_eq!(
+                (s.raw(), c.raw()),
+                (want_s, want_c),
+                "sincos mismatch at {raw}"
+            );
         }
     }
 }

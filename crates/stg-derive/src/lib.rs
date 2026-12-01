@@ -284,9 +284,11 @@ pub fn define_pool(input: TokenStream) -> TokenStream {
                 }
             }
 
-            /// 最低空位（末字按 cap%64 掩码，杜绝幽灵位）。
-            fn first_free(&self) -> ::core::option::Option<usize> {
-                for w in 0..Self::NW {
+            /// 从 `start_word` 起找最低空位并前推游标（同一批量无释放时等价于从 0 扫，省 O(N·NW) 重扫）。
+            #[inline]
+            fn first_free_from(&self, start_word: &mut usize) -> ::core::option::Option<usize> {
+                let mut w = *start_word;
+                while w < Self::NW {
                     let valid: u64 = if w == Self::NW - 1 && Self::CAP % 64 != 0 {
                         (1u64 << (Self::CAP % 64)) - 1
                     } else {
@@ -294,15 +296,29 @@ pub fn define_pool(input: TokenStream) -> TokenStream {
                     };
                     let free = !self.alive[w] & valid;
                     if free != 0 {
+                        *start_word = w;
                         return ::core::option::Option::Some(w * 64 + free.trailing_zeros() as usize);
                     }
+                    w += 1;
                 }
+                *start_word = Self::NW;
                 ::core::option::Option::None
             }
 
             /// 分配：写满全字段 + gen+1；池满返回 None。
             pub(crate) fn alloc(&mut self, init: #init) -> ::core::option::Option<#handle> {
-                let idx = self.first_free()?;
+                let mut w = 0usize;
+                self.alloc_from_word(&mut w, init)
+            }
+
+            /// 从 `start_word` 起分配并单调前推游标；调用方须保证区间内不释放低位槽。
+            #[inline]
+            pub(crate) fn alloc_from_word(
+                &mut self,
+                start_word: &mut usize,
+                init: #init,
+            ) -> ::core::option::Option<#handle> {
+                let idx = self.first_free_from(start_word)?;
                 self.alive[idx / 64] |= 1u64 << (idx % 64);
                 self.generation[idx] = self.generation[idx].wrapping_add(1);
                 #( self.#fnames[idx] = init.#fnames; )*

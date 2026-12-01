@@ -279,12 +279,22 @@ impl WorldBody {
 
     /// 创建一颗弹（P4-a：池满 → NULL + 诊断计数 + last_status；P4-b：radius 双边钳入
     /// `[0, MAX_ENTITY_RADIUS]` + 计数）。
-    pub fn create_bullet(&mut self, mut init: BulletInit) -> BulletHandle {
+    pub fn create_bullet(&mut self, init: BulletInit) -> BulletHandle {
+        let mut w = 0usize;
+        self.create_bullet_from_word(&mut w, init)
+    }
+
+    #[inline]
+    pub(crate) fn create_bullet_from_word(
+        &mut self,
+        start_word: &mut usize,
+        mut init: BulletInit,
+    ) -> BulletHandle {
         if Self::clamp_radius(&mut init.radius) {
             self.diag.contract_viol = self.diag.contract_viol.wrapping_add(1);
         }
         init.transform_head = crate::xform::XFORM_NONE; // 哑弹哨兵：调用方伪造段号无效
-        match self.bullets.alloc(init) {
+        match self.bullets.alloc_from_word(start_word, init) {
             Some(h) => h,
             None => {
                 self.diag.pool_full[POOL_BULLET] = self.diag.pool_full[POOL_BULLET].wrapping_add(1);
@@ -449,10 +459,13 @@ impl WorldBody {
         }
         let mut created: u16 = 0;
         let mut cur_angle = angle0;
+        let mut bullet_word = 0usize;
         'grid: for _ in 0..n_angle {
+            let (sn, cs) = crate::math::trig::sincos(cur_angle);
             let mut cur_speed = speed0;
             for _ in 0..n_speed {
-                let (vx, vy) = crate::math::geom::polar_to_vec(cur_speed, cur_angle);
+                let vx = cur_speed * cs;
+                let vy = cur_speed * sn;
                 init.speed = cur_speed;
                 init.angle = cur_angle;
                 init.vx = vx;
@@ -460,7 +473,11 @@ impl WorldBody {
                 // 逐颗：哑/xform 两路（per-bullet P4-a 语义与单发 API 一致；先段后弹）
                 let fail_pool: usize = if xform.is_empty() {
                     init.transform_head = crate::xform::XFORM_NONE;
-                    if self.bullets.alloc(init).is_some() {
+                    if self
+                        .bullets
+                        .alloc_from_word(&mut bullet_word, init)
+                        .is_some()
+                    {
                         usize::MAX
                     } else {
                         POOL_BULLET
@@ -477,7 +494,11 @@ impl WorldBody {
                             init.transform_head = seg;
                             init.xform_wait = 0;
                             init.xform_next = 0;
-                            if self.bullets.alloc(init).is_some() {
+                            if self
+                                .bullets
+                                .alloc_from_word(&mut bullet_word, init)
+                                .is_some()
+                            {
                                 usize::MAX
                             } else {
                                 self.xforms.free(seg); // 先段后弹回滚（无泄漏）

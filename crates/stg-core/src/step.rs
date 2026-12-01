@@ -431,6 +431,21 @@ impl World {
     }
 }
 
+/// 相位耗时探针的区间名（与 [`step_with_phase_hook`] 的回调序号一一对应）。
+///
+/// 仅用于断层线以上的性能剖析，不改变模拟逻辑，也不在 `stg-core` 内引入时钟依赖。
+pub const STEP_PHASE_NAMES: [&str; 9] = [
+    "begin+in",
+    "ecl",
+    "director",
+    "player",
+    "xform",
+    "integrate",
+    "collide",
+    "settle",
+    "clean+adv",
+];
+
 /// 空导演 = 纯世界模拟（P2：空租户零次循环）。
 pub fn step(
     world: &mut World,
@@ -452,11 +467,37 @@ pub fn step_with_director<F: FnMut(&mut WorldBody)>(
     tables: &crate::tables::WorldTables,
     ecl: &EclImage,
     input: &crate::input::InputFrame,
+    director: F,
+) {
+    step_core_inner(world, tables, ecl, input, director, |_| {});
+}
+
+/// 与 [`step_with_director`] 逐位等价，在每个相位结束后以区间号（0..9，对应
+/// [`STEP_PHASE_NAMES`]）调用宿主探针 `on_phase`。用于上层无侵入逐相位计时。
+pub fn step_with_phase_hook<F: FnMut(&mut WorldBody), H: FnMut(usize)>(
+    world: &mut World,
+    tables: &crate::tables::WorldTables,
+    ecl: &EclImage,
+    input: &crate::input::InputFrame,
+    director: F,
+    on_phase: H,
+) {
+    step_core_inner(world, tables, ecl, input, director, on_phase);
+}
+
+#[inline(always)]
+fn step_core_inner<F: FnMut(&mut WorldBody), H: FnMut(usize)>(
+    world: &mut World,
+    tables: &crate::tables::WorldTables,
+    ecl: &EclImage,
+    input: &crate::input::InputFrame,
     mut director: F,
+    mut on_phase: H,
 ) {
     let b = &mut world.body;
     b.begin(); // 0
     b.decode_input(input); // 1
+    on_phase(0);
     b.phase_enter(PH_DIRECTOR); // 2：导演槽（护栏在组装层押）
     // C 组门禁。**step.rs 唯一的一处**——其余相位的门禁都写在相位函数体内（§3.5 宪法
     // 顺序归组装层，P2；且跳过相位函数会让下一相的 PhaseGuard 断言当场失败）。这里破例
@@ -467,15 +508,23 @@ pub fn step_with_director<F: FnMut(&mut WorldBody)>(
     if !b.scene_frozen() {
         crate::ecl::vm::run_tasks(&mut world.tasks, b, ecl, tables); // 默认租户：ECL 任务运行器先跑
     }
+    on_phase(1);
     director(b);
+    on_phase(2);
     b.update_players(tables); // 3
+    on_phase(3);
     b.run_transforms(ecl.xforms(), tables); // 4
+    on_phase(4);
     b.integrate(tables); // 5
+    on_phase(5);
     b.collide(tables); // 6
+    on_phase(6);
     b.settle(tables); // 7
+    on_phase(7);
     b.phase_enter(PH_ECL_HOOK); // 8：ECL 事件挂钩槽（M0-4 空）
     b.cleanup(); // 9
     b.advance(); // 10
+    on_phase(8);
 }
 
 #[cfg(test)]

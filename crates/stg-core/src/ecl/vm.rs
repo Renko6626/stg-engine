@@ -12,11 +12,10 @@
 #![allow(dead_code)]
 
 use crate::ecl::image::{EclImage, SubId, SubKind};
-use crate::ecl::ops::{self, ARITY};
+use crate::ecl::ops;
 use crate::ecl::syscall;
 use crate::ecl::task::{
-    CALL_DEPTH, EVAL_DEPTH, LOCALS, OWNER_BULLET, OWNER_ENEMY, OWNER_STAGE, TASK_CAP, Task,
-    TaskPool,
+    CALL_DEPTH, EVAL_DEPTH, LOCALS, OWNER_BULLET, OWNER_ENEMY, OWNER_STAGE, Task, TaskPool,
 };
 use crate::events::{EVT_TASK_FAULT, Event};
 use crate::math::Angle;
@@ -133,270 +132,309 @@ pub(crate) fn exec(task: &mut Task, ctx: &mut VmCtx) -> Exec {
 /// 保留——它们只在各自的 op 分支里跑，不在每条指令的公共路径上，静态校验器与它们各自独立
 /// 校验同一件事，互不依赖。
 fn exec_inner(task: &mut Task, ctx: &mut VmCtx, left: &mut u32) -> Exec {
+    let code = ctx.code;
+    let code_len = code.len();
+    let mut pc = task.pc as usize;
+    let mut sp = task.sp as usize;
+    let mut rem = *left;
+
+    macro_rules! finish {
+        ($res:expr) => {{
+            task.pc = pc as u32;
+            task.sp = sp as u8;
+            *left = rem;
+            return $res;
+        }};
+    }
+    macro_rules! pop {
+        () => {{
+            if sp == 0 {
+                finish!(Exec::Fault(FAULT_STACK));
+            }
+            sp -= 1;
+            task.stack[sp]
+        }};
+    }
+    macro_rules! push {
+        ($v:expr) => {{
+            if sp >= EVAL_DEPTH {
+                finish!(Exec::Fault(FAULT_STACK));
+            }
+            task.stack[sp] = $v;
+            sp += 1;
+        }};
+    }
+
     loop {
-        // 预算门：进 exec 时已取 left = min(任务内 4096, 全局余额)——任一耗尽都在下一条
-        // 指令处报错，恰在第 4097 条（或全局余额用尽后的下一条）触发，语义同合并前
-        // （引擎第二刀 §4.3）。
-        if *left == 0 {
-            return Exec::Fault(FAULT_BUDGET);
+        if rem == 0 {
+            finish!(Exec::Fault(FAULT_BUDGET));
         }
-        *left -= 1;
+        rem -= 1;
 
-        let pc = task.pc as usize;
-        let Some(&head) = ctx.code.get(pc) else {
-            return Exec::Fault(FAULT_PC_OOB);
-        };
-        let op = (head & 0xFF) as u8;
-        let arity = ARITY[op as usize] as usize;
-        let opnd_start = pc + 1;
-        let opnd_end = opnd_start + arity;
-        if opnd_end > ctx.code.len() {
-            return Exec::Fault(FAULT_PC_OOB); // 截断指令：操作数字越出 code 边界
+        if pc >= code_len {
+            finish!(Exec::Fault(FAULT_PC_OOB));
         }
-        let next_pc = opnd_end as u32; // 顺序落点；分支类 op 会显式覆写 task.pc 并 continue
-
-        macro_rules! pop {
-            () => {{
-                if task.sp == 0 {
-                    return Exec::Fault(FAULT_STACK);
-                }
-                task.sp -= 1;
-                task.stack[task.sp as usize]
-            }};
-        }
-        macro_rules! push {
-            ($v:expr) => {{
-                if task.sp as usize >= EVAL_DEPTH {
-                    return Exec::Fault(FAULT_STACK);
-                }
-                task.stack[task.sp as usize] = $v;
-                task.sp += 1;
-            }};
-        }
+        let op = (code[pc] & 0xFF) as u8;
 
         match op {
-            ops::OP_END => return Exec::End,
+            ops::OP_END => finish!(Exec::End),
             ops::OP_WAIT => {
                 let frames = pop!();
-                // `wait(n)` 的语义是**等 n 帧**：第 F 帧执行 ⇒ 第 F+n 帧接着跑，
-                // 故 `loop { …; wait(n); }` 的周期恰是 **n**（不是 n+1）。
-                //
-                // 计数器要存 `n − 1`：调度门禁是"`wait > 0` ⇒ 递减并跳过"，即计数器的值
-                // 是**要跳过的帧数**，而 yield 本身已经吃掉了当前帧的剩余部分——那一帧
-                // 不需要再由计数器来买。存 `n` 会多跳一帧（2026-08-01 前的旧行为：
-                // `wait(1)` 变成"隔一帧跑"，凡是自己记帧数的脚本一律偏 1/n）。
-                //
-                // `n == 0` **等同于没写这句**：不 yield、同帧继续。这样 `wait(delay)` 在
-                // `delay` 算出 0 时行为自然（"不延迟"），不必调用方特判。
-                // ⚠️ 代价：`loop { wait(0); }` 是货真价实的死循环，会烧穿单任务指令预算
-                // 被 `FAULT_BUDGET` 杀掉——**确定性的响亮失败**，同 `loop {}` 一个下场。
-                // 又因 `n` 取低 16 位，`wait(65536)` 截断成 0 ⇒ 同样是死循环而非"等 0 帧"。
                 let n = frames as u16;
-                task.pc = next_pc;
+                pc += 1;
                 if n == 0 {
                     continue;
                 }
                 task.wait = n - 1;
-                return Exec::Yield;
+                finish!(Exec::Yield);
             }
             ops::OP_JMP => {
-                task.pc = ctx.code[opnd_start];
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                pc = code[pc + 1] as usize;
                 continue;
             }
             ops::OP_JZ => {
-                let target = ctx.code[opnd_start];
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                let target = code[pc + 1] as usize;
                 let v = pop!();
-                task.pc = if v == 0 { target } else { next_pc };
+                pc = if v == 0 { target } else { pc + 2 };
                 continue;
             }
             ops::OP_CALL => {
-                if task.csp as usize >= CALL_DEPTH {
-                    return Exec::Fault(FAULT_CALL_DEPTH);
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
                 }
-                let Ok(raw) = u16::try_from(ctx.code[opnd_start]) else {
-                    return Exec::Fault(FAULT_BAD_OP);
+                if task.csp as usize >= CALL_DEPTH {
+                    finish!(Exec::Fault(FAULT_CALL_DEPTH));
+                }
+                let Ok(raw) = u16::try_from(code[pc + 1]) else {
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
                 let Some(target) = ctx.ecl.sub_id(raw) else {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
                 let Some(meta) = ctx.ecl.sub_meta(target) else {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
                 if meta.kind() != SubKind::CallOnly {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 }
-                task.calls[task.csp as usize] = next_pc;
+                task.calls[task.csp as usize] = (pc + 2) as u32;
                 task.csp += 1;
-                task.pc = meta.code_entry();
+                pc = meta.code_entry() as usize;
                 continue;
             }
             ops::OP_RET => {
                 if task.csp == 0 {
-                    return Exec::Fault(FAULT_CALL_DEPTH);
+                    finish!(Exec::Fault(FAULT_CALL_DEPTH));
                 }
                 task.csp -= 1;
-                task.pc = task.calls[task.csp as usize];
+                pc = task.calls[task.csp as usize] as usize;
                 continue;
             }
             ops::OP_PUSHI => {
-                let imm = ctx.code[opnd_start] as i32;
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                let imm = code[pc + 1] as i32;
                 push!(imm);
+                pc += 2;
+                continue;
             }
             ops::OP_PUSHL => {
-                let idx = ctx.code[opnd_start] as usize;
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                let idx = code[pc + 1] as usize;
                 if idx >= LOCALS {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 }
                 push!(task.locals[idx]);
+                pc += 2;
+                continue;
             }
             ops::OP_POPL => {
-                let idx = ctx.code[opnd_start] as usize;
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                let idx = code[pc + 1] as usize;
                 if idx >= LOCALS {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 }
                 let v = pop!();
                 task.locals[idx] = v;
+                pc += 2;
+                continue;
             }
             ops::OP_DUP => {
-                if task.sp == 0 {
-                    return Exec::Fault(FAULT_STACK);
+                if sp == 0 {
+                    finish!(Exec::Fault(FAULT_STACK));
                 }
-                let v = task.stack[task.sp as usize - 1];
+                let v = task.stack[sp - 1];
                 push!(v);
+                pc += 1;
+                continue;
             }
             ops::OP_POP => {
                 pop!();
+                pc += 1;
+                continue;
             }
             ops::OP_ADD => {
                 let b = pop!();
                 let a = pop!();
                 push!(a.wrapping_add(b));
+                pc += 1;
+                continue;
             }
             ops::OP_SUB => {
                 let b = pop!();
                 let a = pop!();
                 push!(a.wrapping_sub(b));
+                pc += 1;
+                continue;
             }
             ops::OP_MUL => {
                 let b = pop!();
                 let a = pop!();
                 push!(a.wrapping_mul(b));
+                pc += 1;
+                continue;
             }
             ops::OP_DIV => {
                 let b = pop!();
                 let a = pop!();
                 if b == 0 {
-                    return Exec::Fault(FAULT_DIV_ZERO);
+                    finish!(Exec::Fault(FAULT_DIV_ZERO));
                 }
                 push!(a.wrapping_div(b));
+                pc += 1;
+                continue;
             }
             ops::OP_MOD => {
                 let b = pop!();
                 let a = pop!();
                 if b == 0 {
-                    return Exec::Fault(FAULT_DIV_ZERO);
+                    finish!(Exec::Fault(FAULT_DIV_ZERO));
                 }
                 push!(a.wrapping_rem(b));
+                pc += 1;
+                continue;
             }
             ops::OP_NEG => {
                 let a = pop!();
                 push!(a.wrapping_neg());
+                pc += 1;
+                continue;
             }
             ops::OP_MULF => {
-                // Q16.16 乘：i64 中间量 >>16 归一化回 Q16.16（CLAUDE.md 定点乘法规范）。
                 let b = pop!();
                 let a = pop!();
                 let p = ((a as i64 * b as i64) >> 16) as i32;
                 push!(p);
+                pc += 1;
+                continue;
             }
             ops::OP_DIVF => {
                 let b = pop!();
                 let a = pop!();
                 if b == 0 {
-                    return Exec::Fault(FAULT_DIV_ZERO);
+                    finish!(Exec::Fault(FAULT_DIV_ZERO));
                 }
                 let q = ((a as i64) << 16) / b as i64;
                 push!(q as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_SINB => {
                 let a = pop!();
                 let bam = (a as u32 & 0xFFFF) as u16;
                 push!(trig::sin(Angle(bam)).raw());
+                pc += 1;
+                continue;
             }
             ops::OP_COSB => {
                 let a = pop!();
                 let bam = (a as u32 & 0xFFFF) as u16;
                 push!(trig::cos(Angle(bam)).raw());
+                pc += 1;
+                continue;
             }
             ops::OP_EQ => {
                 let b = pop!();
                 let a = pop!();
                 push!((a == b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_NE => {
                 let b = pop!();
                 let a = pop!();
                 push!((a != b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_LT => {
                 let b = pop!();
                 let a = pop!();
                 push!((a < b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_LE => {
                 let b = pop!();
                 let a = pop!();
                 push!((a <= b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_GT => {
                 let b = pop!();
                 let a = pop!();
                 push!((a > b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_GE => {
                 let b = pop!();
                 let a = pop!();
                 push!((a >= b) as i32);
+                pc += 1;
+                continue;
             }
             ops::OP_SPAWN => {
-                // 操作数 = script id（立即数内联，不弹栈）+ argc（M1.9 T3：表层语言
-                // `spawn f(args)` 传参地基）。**拍板顺序**：argc 上限门 → 脚本号在册门 →
-                // 父栈够不够门——三门都过才真的弹栈+spawn（早失败早止损，任何一门不过
-                // 都零副作用：不碰父栈、不占任务池槽）。
-                //
-                // **弹栈约定（与编译器 pin 死的 ABI）**：编译器把实参按**声明顺序正序压栈**
-                // （arg0 先压…argN 后压，栈顶 = 最后一个实参），故这里必须**逆序**弹出——
-                // 第一次 pop 拿到的是 argN（栈顶），落进 `args[argc-1]`；最后一次 pop 拿到
-                // 的是 arg0，落进 `args[0]`——弹完 `args[0..argc)` 才是声明序，与
-                // `SubBuilder::spawn`/表层 codegen 的压栈序严格配对（同 syscall "正序压栈、
-                // 逆序弹出"惯例的同款镜像）。
-                let Ok(raw) = u16::try_from(ctx.code[opnd_start]) else {
-                    return Exec::Fault(FAULT_BAD_OP);
+                if pc + 2 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
+                }
+                let Ok(raw) = u16::try_from(code[pc + 1]) else {
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
-                let argc = ctx.code[opnd_start + 1] as usize;
+                let argc = code[pc + 2] as usize;
                 if argc > LOCALS {
-                    return Exec::Fault(FAULT_STACK);
+                    finish!(Exec::Fault(FAULT_STACK));
                 }
                 let Some(script) = ctx.ecl.sub_id(raw) else {
-                    // 坏脚本号：同 PUSHL/POPL 越界处置口径，复用 FAULT_BAD_OP。
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
                 let Some(meta) = ctx.ecl.sub_meta(script) else {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 };
                 if meta.kind() != SubKind::Async {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 }
                 if ctx
                     .ecl
                     .param_types(script)
                     .is_none_or(|params| params.len() != argc)
                 {
-                    return Exec::Fault(FAULT_BAD_OP);
+                    finish!(Exec::Fault(FAULT_BAD_OP));
                 }
-                if (task.sp as usize) < argc {
-                    // 父栈不够 argc 个值：确定性拒绝，复用 FAULT_STACK（同求值栈上溢下溢口径）。
-                    return Exec::Fault(FAULT_STACK);
+                if sp < argc {
+                    finish!(Exec::Fault(FAULT_STACK));
                 }
                 let mut args = [0i32; LOCALS];
                 for k in (0..argc).rev() {
@@ -409,18 +447,10 @@ fn exec_inner(task: &mut Task, ctx: &mut VmCtx, left: &mut u32) -> Exec {
                     .spawn(script, meta.code_entry(), owner, parent, ctx.frame)
                 {
                     Some(idx) => {
-                        // 子任务 locals 已被 TaskPool::spawn 全零初始化（复用槽写满纪律）——
-                        // 只需覆写 [0..argc) 段，argc=0 时这是 no-op（金向量两段不变的地基）。
                         ctx.tasks.write_args(idx, &args[..argc]);
-                        // 符卡机构 spec §2.1"继承"：子任务继承父 `spell_bound`（0=不绑也是
-                        // 一种继承值）——整棵模式树随卡死绝，`fire` 挂弹任务（syscall.rs 的
-                        // task-spawn，非本 op）不走此路，故不继承，见该处文档。
                         ctx.tasks.slots[idx as usize].spell_bound = task.spell_bound;
-                        // ABA 修复（复审 Task 2）：`spell_epoch` 必须与 `spell_bound` 同批
-                        // 继承——只继承槽号、不继承代际戳，子任务会带着"当前"epoch 却本该
-                        // 锁定在 spawn 那一刻的世代，槽复用后就会误判为"仍是同一代"。
                         ctx.tasks.slots[idx as usize].spell_epoch = task.spell_epoch;
-                        push!(idx as i32)
+                        push!(idx as i32);
                     }
                     None => {
                         push!(-1);
@@ -428,27 +458,41 @@ fn exec_inner(task: &mut Task, ctx: &mut VmCtx, left: &mut u32) -> Exec {
                             ctx.body.diag.pool_full[POOL_TASK].wrapping_add(1);
                     }
                 }
+                pc += 3;
+                continue;
             }
-            ops::OP_KILL_SELF => return Exec::End, // “End-like”：调度层按 End 统一收尸
+            ops::OP_KILL_SELF => finish!(Exec::End),
             ops::OP_KILL_CHILDREN => {
-                // 升序扫描：parent == 自己池索引+1 者杀（只杀直系一层，不递归——detached
-                // 语义下孙辈是"别的任务的直系子"，与本任务无关）。
                 let target_parent = ctx.self_index + 1;
-                for j in 0..TASK_CAP {
-                    if ctx.tasks.is_alive(j) && ctx.tasks.slots[j].parent == target_parent {
-                        ctx.tasks.kill(j);
+                for w in 0..ctx.tasks.alive.len() {
+                    let mut bits = ctx.tasks.alive[w];
+                    while bits != 0 {
+                        let j = w * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if ctx.tasks.slots[j].parent == target_parent {
+                            ctx.tasks.kill(j);
+                        }
                     }
                 }
+                pc += 1;
+                continue;
             }
             ops::OP_SYS => {
-                let no = ctx.code[opnd_start] as u16;
-                if let Err(code) = syscall::dispatch(no, task, ctx) {
-                    return Exec::Fault(code);
+                if pc + 1 >= code_len {
+                    finish!(Exec::Fault(FAULT_PC_OOB));
                 }
+                let no = code[pc + 1] as u16;
+                task.sp = sp as u8;
+                if let Err(err_code) = syscall::dispatch(no, task, ctx) {
+                    sp = task.sp as usize;
+                    finish!(Exec::Fault(err_code));
+                }
+                sp = task.sp as usize;
+                pc += 2;
+                continue;
             }
-            _ => return Exec::Fault(FAULT_BAD_OP), // 防御：op_implemented 与本 match 若失步，不 panic
+            _ => finish!(Exec::Fault(FAULT_BAD_OP)),
         }
-        task.pc = next_pc;
     }
 }
 
@@ -497,132 +541,110 @@ pub(crate) fn run_tasks(
     let frame = body.frame;
     let mut budget = GLOBAL_BUDGET;
 
-    for i in 0..TASK_CAP {
-        if !tasks.is_alive(i) {
-            continue;
-        }
-        let mut t = tasks.slots[i];
-
-        if t.owner_kind != OWNER_STAGE {
-            let alive = match t.owner_kind {
-                OWNER_ENEMY => {
-                    body.enemies.is_alive(t.owner_index as usize)
-                        && body.enemies.generation[t.owner_index as usize] == t.owner_gen
-                }
-                OWNER_BULLET => {
-                    body.bullets.is_alive(t.owner_index as usize)
-                        && body.bullets.generation[t.owner_index as usize] == t.owner_gen
-                }
-                _ => false, // 未知 owner_kind：不应由合法路径产生，视同悬垂静默回收
-            };
-            if !alive {
-                tasks.kill(i);
+    for w in 0..tasks.alive.len() {
+        let mut bits = tasks.alive[w];
+        while bits != 0 {
+            let i = w * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            // 同字内前面执行的任务可能通过 OP_KILL_CHILDREN 杀掉了更高位槽，需复核存活。
+            if !tasks.is_alive(i) {
                 continue;
             }
-        }
 
-        // 符卡机构 spec §2.1"死"：`spell_bound != 0` 且（绑定槽已非 active **或** 绑定槽
-        // 已被复用给别的卡）⇒ 就地静默杀（镜像上面的 owner 存活门禁——同 owner 失效处置，
-        // 不发 `EVT_TASK_FAULT`、不计 `task_faults`；池序确定，I4）。
-        //
-        // **ABA 修复（复审 Task 2，Critical）**：只看 `active` 会漏判"同槽换卡"——卡 A 结束
-        // 清槽后，若本轮（同一次 `run_tasks` 扫描内）低索引任务先把卡 B `spell_begin` 进同一
-        // 槽，`active` 会重新变 1，仅看 `active` 的旧门禁会把卡 A 的残留任务误判为"仍绑着
-        // 活槽"而放行，导致卡 A 的模式任务与卡 B 并发。`epoch` 是槽复用时单调递增的代际戳
-        // （`spell_begin_internal` 写入，见 `spell.rs`/`world.rs`），旧任务捕获的
-        // `spell_epoch` 是绑定当刻的值——槽被复用后两者必不相等，据此补一条身份比较：
-        // 槽 `active` 但 `epoch` 不匹配 = 旧卡残党，同样杀。
-        if t.spell_bound != 0 {
-            let s = t.spell_bound as usize - 1;
-            if s >= crate::boss::MAX_BOSSES
-                || body.spells[s].active == 0
-                || body.spells[s].epoch != t.spell_epoch
-            {
-                tasks.kill(i);
-                continue;
-            }
-        }
-
-        if t.born_frame == frame {
-            continue;
-        }
-
-        // Independent of script execution and wait; born/owner/spell gates still apply.
-        tasks.interps[i].tick();
-
-        if t.wait > 0 {
-            t.wait -= 1;
-            tasks.slots[i] = t;
-            continue;
-        }
-
-        if budget == 0 {
-            continue; // 本帧没轮到：不是它的错，次帧满血重跑（不 Fault，见函数文档）
-        }
-
-        // D9：敌主协程返回即自燃（ZUN ECL 语义）。`main_task` 存槽号+1、不带 generation，
-        // 故**本函数拥有的每条终止路径**都要清零——否则该槽被同 owner 的子任务复用后，
-        // 子任务结束会误杀 owner。自燃只在自然 `End` 上触发：Fault/坏脚本号是错误路径
-        // （已有 fault 事件），不该顺手把敌收走，但同样要清零 main_task 以防别名误杀。
-        //
-        // 三条**不**在本函数手上的路径，各自的处置：
-        // - `OP_KILL_SELF`（`exec` 内）返回 `Exec::End` → 走下面的自燃分支。即
-        //   **主任务里调 `kill_self()` 等于让这只敌退场**。
-        // - `OP_KILL_CHILDREN`（`exec` 内）直接 `ctx.tasks.kill(j)`，绕过本函数 → 若被杀的
-        //   子任务恰是某敌的 main_task，会留下陈旧槽号（别名隐患）。当前不可达：两个 op 都
-        //   没有表层内建/语句，只有 raw builder 能发；且还需同 owner 的孙任务复用该槽才会
-        //   显形。**若将来把 kill_children 开成表层能力，这里要一并清零。**
-        // - `binding::start_main_with_owner` 根本不写 `main_task` → 敌属**根**脚本豁免 D9
-        //   （金向量的 boss 正是这样挂的，故本刀对 golden 零漂移）。
-        let is_main = t.owner_kind == OWNER_ENEMY
-            && body.enemies.main_task[t.owner_index as usize] == i as u32 + 1;
-
-        let Some(_meta) = ecl.sub_meta(t.script) else {
-            // 脚本号已不在册（画面外情形——正常 spawn 路径已在创建时校验，这里是防御）：
-            // 视同确定性坏行为，杀 + 事件 + 计数。
-            tasks.kill(i);
-            if is_main {
-                body.enemies.main_task[t.owner_index as usize] = 0;
-            }
-            body.diag.task_faults = body.diag.task_faults.wrapping_add(1);
-            body.push_event(fault_event(i as u16, FAULT_BAD_OP, t.script));
-            continue;
-        };
-        let mut ctx = VmCtx {
-            code: ecl.code(),
-            budget: &mut budget,
-            tasks: &mut *tasks,
-            ecl,
-            body: &mut *body,
-            tables,
-            self_index: i as u16,
-            frame,
-        };
-        // 三分支都先把本轮执行到的最终状态写回槽位，再决定是否 `kill`——`kill` 只翻
-        // alive 位，不清字节（同 xform.rs/其它池先例）；死后的槽仍应是"最后一次真实执行
-        // 到的状态"（校验和忠实反映模拟发生了什么），而不是执行前的陈值。
-        match exec(&mut t, &mut ctx) {
-            Exec::Yield => tasks.slots[i] = t,
-            Exec::End => {
-                tasks.slots[i] = t;
-                tasks.kill(i);
-                if is_main {
-                    let e = t.owner_index as usize;
-                    body.enemies.main_task[e] = 0;
-                    // **静默退场**，不走 damage_enemy：脚本跑完是"退场"不是"被击破"——
-                    // 不掉道具、不加分、不发 EVT_ENEMY_DIED（ZUN 口径）。相位 9 cleanup
-                    // 见 ENEMY_DYING 即回收。
-                    body.enemies.flags[e] |= crate::enemy::ENEMY_DYING;
+            let owner_kind = tasks.slots[i].owner_kind;
+            let owner_index = tasks.slots[i].owner_index;
+            let owner_gen = tasks.slots[i].owner_gen;
+            if owner_kind != OWNER_STAGE {
+                let alive = match owner_kind {
+                    OWNER_ENEMY => {
+                        body.enemies.is_alive(owner_index as usize)
+                            && body.enemies.generation[owner_index as usize] == owner_gen
+                    }
+                    OWNER_BULLET => {
+                        body.bullets.is_alive(owner_index as usize)
+                            && body.bullets.generation[owner_index as usize] == owner_gen
+                    }
+                    _ => false,
+                };
+                if !alive {
+                    tasks.kill(i);
+                    continue;
                 }
             }
-            Exec::Fault(code) => {
-                tasks.slots[i] = t;
+
+            let spell_bound = tasks.slots[i].spell_bound;
+            if spell_bound != 0 {
+                let s = spell_bound as usize - 1;
+                if s >= crate::boss::MAX_BOSSES
+                    || body.spells[s].active == 0
+                    || body.spells[s].epoch != tasks.slots[i].spell_epoch
+                {
+                    tasks.kill(i);
+                    continue;
+                }
+            }
+
+            if tasks.slots[i].born_frame == frame {
+                continue;
+            }
+
+            // Independent of script execution and wait; born/owner/spell gates still apply.
+            tasks.interps[i].tick();
+
+            if tasks.slots[i].wait > 0 {
+                tasks.slots[i].wait -= 1;
+                continue;
+            }
+
+            if budget == 0 {
+                continue; // 本帧没轮到：不是它的错，次帧满血重跑（不 Fault，见函数文档）
+            }
+
+            let is_main = owner_kind == OWNER_ENEMY
+                && body.enemies.main_task[owner_index as usize] == i as u32 + 1;
+            let script = tasks.slots[i].script;
+
+            let Some(_meta) = ecl.sub_meta(script) else {
                 tasks.kill(i);
                 if is_main {
-                    body.enemies.main_task[t.owner_index as usize] = 0;
+                    body.enemies.main_task[owner_index as usize] = 0;
                 }
                 body.diag.task_faults = body.diag.task_faults.wrapping_add(1);
-                body.push_event(fault_event(i as u16, code, t.script));
+                body.push_event(fault_event(i as u16, FAULT_BAD_OP, script));
+                continue;
+            };
+
+            let mut t = tasks.slots[i];
+            let mut ctx = VmCtx {
+                code: ecl.code(),
+                budget: &mut budget,
+                tasks: &mut *tasks,
+                ecl,
+                body: &mut *body,
+                tables,
+                self_index: i as u16,
+                frame,
+            };
+            match exec(&mut t, &mut ctx) {
+                Exec::Yield => tasks.slots[i] = t,
+                Exec::End => {
+                    tasks.slots[i] = t;
+                    tasks.kill(i);
+                    if is_main {
+                        let e = owner_index as usize;
+                        body.enemies.main_task[e] = 0;
+                        body.enemies.flags[e] |= crate::enemy::ENEMY_DYING;
+                    }
+                }
+                Exec::Fault(code) => {
+                    tasks.slots[i] = t;
+                    tasks.kill(i);
+                    if is_main {
+                        body.enemies.main_task[owner_index as usize] = 0;
+                    }
+                    body.diag.task_faults = body.diag.task_faults.wrapping_add(1);
+                    body.push_event(fault_event(i as u16, code, script));
+                }
             }
         }
     }
@@ -633,6 +655,7 @@ mod tests {
     use super::*;
     use crate::ecl::image::{EntryInit, SubInit, SubKind, test_image};
     use crate::ecl::ops::*;
+    use crate::ecl::task::TASK_CAP;
 
     fn async_image(code: Vec<u32>, params: usize) -> EclImage {
         test_image(

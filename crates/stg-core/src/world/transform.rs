@@ -30,26 +30,70 @@ impl WorldBody {
         }
         let nw = self.bullets.alive.len();
         for w in 0..nw {
-            let mut bits = self.bullets.alive[w];
-            while bits != 0 {
-                let i = w * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if self.bullets.transform_head[i] == XFORM_NONE {
-                    continue; // 哑弹
-                }
-                if self.bullets.delay[i] > 0 {
-                    continue; // 激活前变换不走（delay 递减归 integrate）
-                }
-                if self.bullets.flags[i] & crate::bullets::BULLET_STEP_LIVE != 0 {
-                    self.tick_steps(i); // 与游标并发：wait/WAIT_SIGNAL 期间插值照走
-                }
+            let bits = self.bullets.alive[w];
+            if bits == 0 {
+                continue;
+            }
+            let base = w * 64;
+            // 快速跳过全哑弹块：XFORM_NONE = 0xFFFF，按位与恒等于 0xFFFF 当且仅当 64 槽全无变换。
+            let mut all_none = XFORM_NONE;
+            for &h in &self.bullets.transform_head[base..base + 64] {
+                all_none &= h;
+            }
+            if all_none == XFORM_NONE {
+                continue;
+            }
+            self.run_transforms_word(base, bits, programs, tables);
+        }
+    }
+
+    #[inline(never)]
+    fn run_transforms_word(
+        &mut self,
+        base: usize,
+        mut bits: u64,
+        programs: &program::XformPrograms,
+        tables: &crate::tables::WorldTables,
+    ) {
+        if bits == u64::MAX {
+            let heads = &self.bullets.transform_head[base..base + 64];
+            let delays = &self.bullets.delay[base..base + 64];
+            let flags = &self.bullets.flags[base..base + 64];
+            let waits = &self.bullets.xform_wait[base..base + 64];
+            let nexts = &self.bullets.xform_next[base..base + 64];
+            let mut any_work = false;
+            for k in 0..64 {
+                let active = (heads[k] != XFORM_NONE)
+                    & (delays[k] == 0)
+                    & (((flags[k] & crate::bullets::BULLET_STEP_LIVE) != 0)
+                        | (waits[k] != 0)
+                        | (nexts[k] < SLOTS_PER_SEG as u8));
+                any_work |= active;
+            }
+            if !any_work {
+                return;
+            }
+        }
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.bullets.transform_head[i] == XFORM_NONE {
+                continue; // 哑弹
+            }
+            if self.bullets.delay[i] > 0 {
+                continue; // 激活前变换不走（delay 递减归 integrate）
+            }
+            if self.bullets.flags[i] & crate::bullets::BULLET_STEP_LIVE != 0 {
+                self.tick_steps(i); // 与游标并发：wait/WAIT_SIGNAL 期间插值照走
+            }
+            if self.bullets.xform_wait[i] > 0 {
+                self.bullets.xform_wait[i] -= 1;
                 if self.bullets.xform_wait[i] > 0 {
-                    self.bullets.xform_wait[i] -= 1;
-                    if self.bullets.xform_wait[i] > 0 {
-                        continue;
-                    }
-                    // 递减归零：当帧放行（wait=W ⇒ 恰 W 帧后发射）
+                    continue;
                 }
+                // 递减归零：当帧放行（wait=W ⇒ 恰 W 帧后发射）
+            }
+            if (self.bullets.xform_next[i] as usize) < SLOTS_PER_SEG {
                 self.advance_cursor(i, programs, tables);
             }
         }

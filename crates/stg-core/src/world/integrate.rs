@@ -64,51 +64,138 @@ impl WorldBody {
 
     /// 相位 5 趟一：弹（delay 门 → 模式效果 → pos+=vel → 反弹 → life）。
     fn integrate_bullets(&mut self) {
+        const SPECIAL_FLAGS: u8 = crate::bullets::BULLET_POLAR_FX
+            | crate::bullets::BULLET_CART_FX
+            | crate::bullets::BULLET_BOUNCE_MASK;
         let nw = self.bullets.alive.len();
         for w in 0..nw {
-            let mut bits = self.bullets.alive[w];
-            while bits != 0 {
-                let i = w * 64 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if self.bullets.delay[i] > 0 {
-                    self.bullets.delay[i] -= 1; // delay 期不动
+            let bits = self.bullets.alive[w];
+            if bits == 0 {
+                continue;
+            }
+            let base = w * 64;
+            if bits == u64::MAX {
+                let mut any_delay = 0u8;
+                for &d in &self.bullets.delay[base..base + 64] {
+                    any_delay |= d;
+                }
+                let mut any_flag = 0u8;
+                for &f in &self.bullets.flags[base..base + 64] {
+                    any_flag |= f;
+                }
+                let mut any_keep = 0u16;
+                for &k in &self.bullets.offscreen_keep_left[base..base + 64] {
+                    any_keep |= k;
+                }
+                if any_delay == 0 && (any_flag & SPECIAL_FLAGS) == 0 && any_keep == 0 {
+                    // 纯直飞满块快路径：连续 64 槽，便于自动向量化且只触碰 4–5 条数组。
+                    let xs = &mut self.bullets.x[base..base + 64];
+                    let vxs = &self.bullets.vx[base..base + 64];
+                    for k in 0..64 {
+                        xs[k] = xs[k] + vxs[k];
+                    }
+                    let ys = &mut self.bullets.y[base..base + 64];
+                    let vys = &self.bullets.vy[base..base + 64];
+                    for k in 0..64 {
+                        ys[k] = ys[k] + vys[k];
+                    }
+                    let lives = &mut self.bullets.life[base..base + 64];
+                    let mut all_immortal = 0xFFFFu16;
+                    for &l in lives.iter() {
+                        all_immortal &= l;
+                    }
+                    if all_immortal != 0xFFFF {
+                        for l in lives.iter_mut() {
+                            let dec = u16::from(*l != 0xFFFF && *l > 0);
+                            *l -= dec;
+                        }
+                    }
                     continue;
                 }
-                let fl = self.bullets.flags[i];
-                debug_assert_ne!(
-                    fl & (crate::bullets::BULLET_POLAR_FX | crate::bullets::BULLET_CART_FX),
-                    crate::bullets::BULLET_POLAR_FX | crate::bullets::BULLET_CART_FX,
-                    "模式位互斥被破坏（P4-c 帧内断言）"
+                if any_delay == 0
+                    && (any_flag
+                        & (crate::bullets::BULLET_CART_FX | crate::bullets::BULLET_BOUNCE_MASK))
+                        == 0
+                    && any_keep == 0
+                {
+                    self.integrate_bullets_full_polar(base);
+                    continue;
+                }
+            }
+            self.integrate_bullets_word_slow(base, bits);
+        }
+    }
+
+    #[inline(never)]
+    fn integrate_bullets_full_polar(&mut self, base: usize) {
+        for k in 0..64 {
+            let i = base + k;
+            let fl = self.bullets.flags[i];
+            if fl & crate::bullets::BULLET_POLAR_FX != 0 {
+                debug_assert_eq!(
+                    fl & crate::bullets::BULLET_POLAR_STALE,
+                    0,
+                    "POLAR 积分读到陈值极坐标（漏 materialize，i={i}）"
                 );
-                if fl & crate::bullets::BULLET_POLAR_FX != 0 {
-                    debug_assert_eq!(
-                        fl & crate::bullets::BULLET_POLAR_STALE,
-                        0,
-                        "POLAR 积分读到陈值极坐标（漏 materialize，i={i}）"
-                    );
-                    self.bullets.angle[i] =
-                        self.bullets.angle[i].add_delta(self.bullets.ang_vel[i]);
-                    self.bullets.speed[i] = self.bullets.speed[i] + self.bullets.accel[i];
-                    self.refresh_vel_from_polar(i);
-                } else if fl & crate::bullets::BULLET_CART_FX != 0 {
-                    self.bullets.vx[i] = self.bullets.vx[i] + self.bullets.ax[i];
-                    self.bullets.vy[i] = self.bullets.vy[i] + self.bullets.ay[i];
-                    // 惰性化（引擎第二刀 §5）：不再逐帧回填 speed/angle，只标脏；
-                    // 谁真要读（materialize_polar/`polar()` 视图）时才按 vx/vy 算。
-                    self.bullets.flags[i] |= crate::bullets::BULLET_POLAR_STALE;
-                }
-                self.bullets.x[i] = self.bullets.x[i] + self.bullets.vx[i];
-                self.bullets.y[i] = self.bullets.y[i] + self.bullets.vy[i];
-                // D4 反弹：位移后同帧折返（每帧每轴至多一次；速度按模式全域一致更新）
-                if self.bullets.flags[i] & crate::bullets::BULLET_BOUNCE_MASK != 0 {
-                    self.bounce_bullet(i);
-                }
-                if self.bullets.offscreen_keep_left[i] > 0 {
-                    self.bullets.offscreen_keep_left[i] -= 1;
-                }
-                if self.bullets.life[i] != 0xFFFF && self.bullets.life[i] > 0 {
-                    self.bullets.life[i] -= 1;
-                }
+                self.bullets.angle[i] = self.bullets.angle[i].add_delta(self.bullets.ang_vel[i]);
+                self.bullets.speed[i] = self.bullets.speed[i] + self.bullets.accel[i];
+                self.refresh_vel_from_polar(i);
+            }
+            self.bullets.x[i] = self.bullets.x[i] + self.bullets.vx[i];
+            self.bullets.y[i] = self.bullets.y[i] + self.bullets.vy[i];
+        }
+        let lives = &mut self.bullets.life[base..base + 64];
+        let mut all_immortal = 0xFFFFu16;
+        for &l in lives.iter() {
+            all_immortal &= l;
+        }
+        if all_immortal != 0xFFFF {
+            for l in lives.iter_mut() {
+                let dec = u16::from(*l != 0xFFFF && *l > 0);
+                *l -= dec;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn integrate_bullets_word_slow(&mut self, base: usize, mut bits: u64) {
+        while bits != 0 {
+            let i = base + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if self.bullets.delay[i] > 0 {
+                self.bullets.delay[i] -= 1; // delay 期不动
+                continue;
+            }
+            let fl = self.bullets.flags[i];
+            debug_assert_ne!(
+                fl & (crate::bullets::BULLET_POLAR_FX | crate::bullets::BULLET_CART_FX),
+                crate::bullets::BULLET_POLAR_FX | crate::bullets::BULLET_CART_FX,
+                "模式位互斥被破坏（P4-c 帧内断言）"
+            );
+            if fl & crate::bullets::BULLET_POLAR_FX != 0 {
+                debug_assert_eq!(
+                    fl & crate::bullets::BULLET_POLAR_STALE,
+                    0,
+                    "POLAR 积分读到陈值极坐标（漏 materialize，i={i}）"
+                );
+                self.bullets.angle[i] = self.bullets.angle[i].add_delta(self.bullets.ang_vel[i]);
+                self.bullets.speed[i] = self.bullets.speed[i] + self.bullets.accel[i];
+                self.refresh_vel_from_polar(i);
+            } else if fl & crate::bullets::BULLET_CART_FX != 0 {
+                self.bullets.vx[i] = self.bullets.vx[i] + self.bullets.ax[i];
+                self.bullets.vy[i] = self.bullets.vy[i] + self.bullets.ay[i];
+                self.bullets.flags[i] |= crate::bullets::BULLET_POLAR_STALE;
+            }
+            self.bullets.x[i] = self.bullets.x[i] + self.bullets.vx[i];
+            self.bullets.y[i] = self.bullets.y[i] + self.bullets.vy[i];
+            if fl & crate::bullets::BULLET_BOUNCE_MASK != 0 {
+                self.bounce_bullet(i);
+            }
+            if self.bullets.offscreen_keep_left[i] > 0 {
+                self.bullets.offscreen_keep_left[i] -= 1;
+            }
+            if self.bullets.life[i] != 0xFFFF && self.bullets.life[i] > 0 {
+                self.bullets.life[i] -= 1;
             }
         }
     }

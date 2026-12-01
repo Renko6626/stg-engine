@@ -98,40 +98,138 @@ impl WorldBody {
                 continue; // 门禁：只 Alive 且非无敌参与
             }
             let (px, py) = (self.players[p].x, self.players[p].y);
-            let hit_r = self.players[p].hit_radius;
+            let pr = self.players[p].hit_radius.raw() as i64;
             let nw = self.bullets.alive.len();
             for w in 0..nw {
-                let mut bits = self.bullets.alive[w];
-                while bits != 0 {
-                    let b = w * 64 + bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    if self.bullets.delay[b] > 0 {
-                        continue; // delay 弹不参与
+                let bits = self.bullets.alive[w];
+                if bits == 0 {
+                    continue;
+                }
+                self.collide_bullets_word::<MODERN, GRAZE>(w * 64, bits, p, px, py, pr);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn collide_bullets_word<const MODERN: bool, const GRAZE: bool>(
+        &mut self,
+        base: usize,
+        bits: u64,
+        p: usize,
+        px: Fx,
+        py: Fx,
+        pr: i64,
+    ) {
+        if bits.count_ones() >= 16 {
+            // 块级最大半径保守 AABB 向量初筛：远距弹整块跳过，不读 delay、不算 64 位乘法。
+            let mut max_br = 0i32;
+            for &r in &self.bullets.radius[base..base + 64] {
+                max_br = max_br.max(r.raw());
+            }
+            let max_br64 = max_br as i64;
+            let reach = if GRAZE {
+                if MODERN {
+                    max_br64 + pr + (40i64 << 16).max(max_br64 * 2 / 5)
+                } else {
+                    max_br64 + pr + (20i64 << 16)
+                }
+            } else {
+                max_br64 + pr
+            };
+            if let Ok(reach_i32) = i32::try_from(reach)
+                && (0..(i32::MAX / 2)).contains(&reach_i32)
+                && let (Some(x_lo), Some(_), Some(y_lo), Some(_)) = (
+                    px.raw().checked_sub(reach_i32),
+                    px.raw().checked_add(reach_i32),
+                    py.raw().checked_sub(reach_i32),
+                    py.raw().checked_add(reach_i32),
+                )
+            {
+                let span = (reach_i32 as u32) * 2;
+                let xs = &self.bullets.x[base..base + 64];
+                let ys = &self.bullets.y[base..base + 64];
+                let mut cand = [0u8; 64];
+                let mut any = 0u8;
+                for k in 0..64 {
+                    let in_box = ((xs[k].raw().wrapping_sub(x_lo) as u32) <= span)
+                        & ((ys[k].raw().wrapping_sub(y_lo) as u32) <= span);
+                    let c = in_box as u8;
+                    cand[k] = c;
+                    any |= c;
+                }
+                if any == 0 {
+                    return;
+                }
+                for chunk in 0..8 {
+                    let off = chunk * 8;
+                    let packed = u64::from_ne_bytes([
+                        cand[off],
+                        cand[off + 1],
+                        cand[off + 2],
+                        cand[off + 3],
+                        cand[off + 4],
+                        cand[off + 5],
+                        cand[off + 6],
+                        cand[off + 7],
+                    ]);
+                    if packed == 0 {
+                        continue;
                     }
-                    let dx = self.bullets.x[b] - px;
-                    let dy = self.bullets.y[b] - py;
-                    let d2 = len_sq(dx, dy);
-                    let br = self.bullets.radius[b].raw() as i64;
-                    let pr = hit_r.raw() as i64;
-                    // 有意保留独立判定：同帧可以既擦弹又中弹，计分仍每弹每玩家一次。
-                    if GRAZE {
-                        let threshold = if MODERN {
-                            let margin = (40i64 << 16).max(br * 2 / 5);
-                            br * br + (pr + margin) * (pr + margin)
-                        } else {
-                            let radius = br + pr + (20i64 << 16);
-                            radius * radius
-                        };
-                        if d2 < threshold {
-                            self.push_hit(ROW_BULLET_PLAYER_GRAZE, b as u16, p as u16);
+                    let mut sub = ((bits >> off) & 0xFF) as u32;
+                    while sub != 0 {
+                        let bit = sub.trailing_zeros() as usize;
+                        sub &= sub - 1;
+                        let k = off + bit;
+                        if cand[k] != 0 {
+                            self.check_bullet_player::<MODERN, GRAZE>(base + k, p, px, py, pr);
                         }
                     }
-                    let threshold = circle_hit_threshold_sq::<MODERN>(br, pr);
-                    if d2 < threshold {
-                        self.push_hit(ROW_BULLET_PLAYER_HIT, b as u16, p as u16);
-                    }
                 }
+                return;
             }
+        }
+        let mut rem = bits;
+        while rem != 0 {
+            let b = base + rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            self.check_bullet_player::<MODERN, GRAZE>(b, p, px, py, pr);
+        }
+    }
+
+    #[inline(never)]
+    fn check_bullet_player<const MODERN: bool, const GRAZE: bool>(
+        &mut self,
+        b: usize,
+        p: usize,
+        px: Fx,
+        py: Fx,
+        pr: i64,
+    ) {
+        if self.bullets.delay[b] > 0 {
+            return; // delay 弹不参与
+        }
+        let dx = self.bullets.x[b] - px;
+        let dy = self.bullets.y[b] - py;
+        let d2 = len_sq(dx, dy);
+        let br = self.bullets.radius[b].raw() as i64;
+        // 有意保留独立判定：同帧可以既擦弹又中弹，计分仍每弹每玩家一次。
+        // 半径恒非负 ⇒ graze 阈值严格大于 hit 阈值，未擦弹必然未中弹，直接早退。
+        if GRAZE {
+            let threshold = if MODERN {
+                let margin = (40i64 << 16).max(br * 2 / 5);
+                br * br + (pr + margin) * (pr + margin)
+            } else {
+                let radius = br + pr + (20i64 << 16);
+                radius * radius
+            };
+            if d2 >= threshold {
+                return;
+            }
+            self.push_hit(ROW_BULLET_PLAYER_GRAZE, b as u16, p as u16);
+        }
+        let threshold = circle_hit_threshold_sq::<MODERN>(br, pr);
+        if d2 < threshold {
+            self.push_hit(ROW_BULLET_PLAYER_HIT, b as u16, p as u16);
         }
     }
     /// 行 3：敌体（enemy.radius）× 自机 hit_radius。

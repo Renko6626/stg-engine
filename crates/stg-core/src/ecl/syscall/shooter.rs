@@ -337,6 +337,8 @@ pub(super) fn sys_sh_fire(task: &mut Task, ctx: &mut VmCtx) -> Result<(), u8> {
     // 奇数路时 (n−1) 为偶数、除 2 精确；偶数路截断半个 BAM 单位（1/65536 圈，确定且可忽略）。
     let fan_center = ((n_angle - 1) * step) / 2;
     let mut created: u32 = 0;
+    let mut bullet_word = 0usize;
+    let has_dist = sh.dist != Fx::ZERO;
     'grid: for i in 0..n_angle {
         let mut cur_speed = sh.speed0;
         for j in 0..sh.n_speed as i32 {
@@ -346,11 +348,13 @@ pub(super) fn sys_sh_fire(task: &mut Task, ctx: &mut VmCtx) -> Result<(), u8> {
                 base + i * step - fan_center
             };
             let angle = bam(raw);
-            // `dist`：逐颗沿**各自**角度推出去，不是整环平移（判别腿
-            // `dist_pushes_each_bullet_along_its_own_angle`）。dist=0 时 polar_to_vec
-            // 恒返 (0,0)，故不必分支。
-            let (dx, dy) = polar_to_vec(sh.dist, angle);
-            let (vx, vy) = polar_to_vec(cur_speed, angle);
+            let (sn, cs) = crate::math::trig::sincos(angle);
+            let (dx, dy) = if has_dist {
+                (sh.dist * cs, sh.dist * sn)
+            } else {
+                (Fx::ZERO, Fx::ZERO)
+            };
+            let (vx, vy) = (cur_speed * cs, cur_speed * sn);
             let init = BulletInit {
                 x: origin_x + dx,
                 y: origin_y + dy,
@@ -378,7 +382,7 @@ pub(super) fn sys_sh_fire(task: &mut Task, ctx: &mut VmCtx) -> Result<(), u8> {
                 ctx.body
                     .create_bullet_with_bound_xform(init, &sh.binding, ctx.ecl.xforms(), tables)
             } else if xform_len == 0 {
-                ctx.body.create_bullet(init)
+                ctx.body.create_bullet_from_word(&mut bullet_word, init)
             } else {
                 ctx.body
                     .create_bullet_with_xform(init, &xform_buf[..xform_len])
